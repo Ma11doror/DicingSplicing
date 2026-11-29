@@ -10,6 +10,7 @@ use crate::media::{timecode, Notify};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub struct Picture {
     name: &'static str,
@@ -17,6 +18,8 @@ pub struct Picture {
     /// With the frames file each one reads: a file put in another's place has new frames.
     decoders: BTreeMap<SourceId, (PathBuf, FrameDecoder)>,
     texture: Option<TextureHandle>,
+    /// The texture's pixels, for a frame put together on the processor.
+    image: Option<Arc<ColorImage>>,
     /// The source whose frame the texture holds.
     shown: Option<SourceId>,
     /// The frame asked for last.
@@ -30,7 +33,7 @@ pub struct Picture {
 
 impl Picture {
     pub fn new(name: &'static str, notify: Notify) -> Self {
-        Self { name, notify, decoders: BTreeMap::new(), texture: None, shown: None, wanted: None, raw: None, color: None, shown_color: None }
+        Self { name, notify, decoders: BTreeMap::new(), texture: None, image: None, shown: None, wanted: None, raw: None, color: None, shown_color: None }
     }
 
     /// The colour of the clip the frames are of; None shows them as they are.
@@ -78,10 +81,12 @@ impl Picture {
         if let Some(color) = &self.color {
             Grade::new(color).apply(&mut image.pixels);
         }
+        let image = Arc::new(image);
         match &mut self.texture {
-            Some(texture) => texture.set(image, TextureOptions::LINEAR),
-            None => self.texture = Some(ctx.load_texture(self.name, image, TextureOptions::LINEAR)),
+            Some(texture) => texture.set(Arc::clone(&image), TextureOptions::LINEAR),
+            None => self.texture = Some(ctx.load_texture(self.name, Arc::clone(&image), TextureOptions::LINEAR)),
         }
+        self.image = Some(image);
         self.shown_color = self.color;
     }
 
@@ -90,12 +95,18 @@ impl Picture {
         self.texture.as_ref().filter(|_| self.shown == Some(source))
     }
 
+    /// The texture's pixels, if it holds a frame of `source`.
+    pub fn image_of(&self, source: SourceId) -> Option<&Arc<ColorImage>> {
+        self.image.as_ref().filter(|_| self.shown == Some(source))
+    }
+
     /// Forgets a source, whose frames are gone or are being made again.
     pub fn forget(&mut self, source: SourceId) {
         self.decoders.remove(&source);
         if self.shown == Some(source) {
             self.shown = None;
             self.raw = None;
+            self.image = None;
         }
         if self.wanted.is_some_and(|(wanted, _)| wanted == source) {
             self.wanted = None;

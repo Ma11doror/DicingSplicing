@@ -2,7 +2,7 @@
 //! looks wrong. As text for people, and as JSON for programs.
 
 use crate::cli::pieces::{clips, find_video_track, ROUNDING, TRACK};
-use crate::core::edit::{speed_text, Sequence, Span};
+use crate::core::edit::{speed_text, Blend, Sequence, Span};
 use crate::core::project::{file_label, Project};
 use crate::media::probe::MediaInfo;
 use crate::media::timecode::format;
@@ -41,6 +41,10 @@ pub struct Line {
     /// The point of the frame its picture keeps to, when the editor made it smaller than the frame
     /// and put it there.
     pub anchor: Option<&'static str>,
+    /// How much of its picture shows over what is under it, from 0 to 1. Set in the editor.
+    pub opacity: f64,
+    /// How its picture mixes with what is under it: Normal lays it over. Set in the editor.
+    pub blend: Blend,
 }
 
 /// What `show` tells, and every command after a change.
@@ -78,6 +82,8 @@ pub fn summary(project: &Project) -> Summary {
                     holds: clip.holds().iter().map(|hold| (hold.at, hold.span.len())).collect(),
                     bars: clip.transform.bars && clip.transform.zoom < 1.0 - ROUNDING,
                     anchor: (!clip.transform.anchor.is_frame()).then(|| clip.transform.anchor.name()),
+                    opacity: clip.own_opacity(),
+                    blend: clip.blend,
                 })
                 .collect()
         })
@@ -144,6 +150,12 @@ impl Summary {
                 if let Some(anchor) = line.anchor {
                     bars += &format!(", anchored to the {}", anchor.to_lowercase());
                 }
+                if line.opacity < 1.0 {
+                    bars += &format!(", at {:.0}% opacity", line.opacity * 100.0);
+                }
+                if !line.blend.is_normal() {
+                    bars += &format!(", blend mode {}", line.blend.name());
+                }
                 let plays = match (line.still, line.image) {
                     (true, true) => format!("{file}, an image"),
                     (true, false) => format!("{file}, its frame at {} held", format(line.from)),
@@ -174,7 +186,7 @@ impl Summary {
                 json!({
                     "number": line.number, "name": line.name, "start": line.start, "length": line.length, "file": line.file, "from": line.from, "to": line.to,
                     "speed": line.speed, "slow_motion": slow_motion, "holds": holds, "still": line.still, "image": line.image, "bars": line.bars,
-                    "anchor": line.anchor.map(str::to_lowercase),
+                    "anchor": line.anchor.map(str::to_lowercase), "opacity": line.opacity, "blend_mode": line.blend.name().to_lowercase(),
                 })
             })
             .collect();
@@ -314,6 +326,18 @@ mod tests {
         assert!(summary.text().contains("install.mp4 00:12.00 to 04:05.00, at ×2\n") || summary.text().ends_with("install.mp4 00:12.00 to 04:05.00, at ×2"), "{}", summary.text());
         assert!(summary.text().contains("  00:12.50  01:56.50  "), "half as long: {}", summary.text());
         assert_eq!(summary.json()["clips"][1]["speed"], 2.0);
+    }
+
+    #[test]
+    fn a_clip_seen_through_or_blending_says_so() {
+        let mut project = lesson();
+        let intro = &mut project.sequence.tracks[0].clips[0];
+        (intro.opacity, intro.blend) = (0.6, Blend::SoftLight);
+        let summary = summary(&project);
+        assert!(summary.text().contains("intro.mp4 00:00.00 to 00:12.50, at 60% opacity, blend mode Soft light\n"), "{}", summary.text());
+        let json = summary.json();
+        assert_eq!((json["clips"][0]["opacity"].as_f64(), json["clips"][0]["blend_mode"].as_str()), (Some(0.6), Some("soft light")));
+        assert_eq!((json["clips"][1]["opacity"].as_f64(), json["clips"][1]["blend_mode"].as_str()), (Some(1.0), Some("normal")));
     }
 
     #[test]

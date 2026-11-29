@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod blend;
 pub mod cache;
 pub mod frames;
 pub mod geometry;

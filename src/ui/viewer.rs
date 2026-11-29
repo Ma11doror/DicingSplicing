@@ -3,16 +3,22 @@
 //! frame, with handles that move, resize and turn it. The view fits the frame with all of that
 //! picture around it, or is zoomed and moved by hand.
 
+use crate::core::edit::Blend;
 use crate::core::preset::{self, SafeZone};
+use crate::media::blend;
 use crate::media::geometry::{self, Mask, Outline, Placement, Transform, MAX_ASPECT, MIN_ASPECT};
 use crate::ui::flash;
 use egui::epaint::Vertex;
-use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Mesh, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Vec2};
+use egui::{pos2, vec2, Align2, Color32, ColorImage, CursorIcon, FontId, Mesh, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, Vec2};
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Behind the frame, where the result is not.
 pub const BACKGROUND: Color32 = Color32::from_gray(16);
+/// The pictures put together on the processor are at most this many pixels on the frame's shorter
+/// side: as many as the frames the editor decodes have.
+const COMPOSED_SHORT_SIDE: f64 = 540.0;
 /// Room around what the view fits: for the arrows that turn the picture.
 const MARGIN: f32 = 34.0;
 const ARROW_RADIUS: f32 = 11.0;
@@ -201,9 +207,13 @@ pub struct FrameOverlay {
 pub struct Layer {
     /// Its frame; none until it is decoded.
     pub texture: Option<TextureHandle>,
+    /// The same frame's pixels, for a frame put together on the processor.
+    pub image: Option<Arc<ColorImage>>,
+    /// How it mixes with what is under it.
+    pub blend: Blend,
     pub size: [f64; 2],
     pub transform: Transform,
-    /// How much of it shows: less while it fades.
+    /// How much of it shows: its opacity, less while it fades.
     pub opacity: f32,
     /// It is a clip at the playhead, which can be picked and moved; not a picture kept on the
     /// screen until that clip's frame is there.
@@ -643,6 +653,43 @@ fn reshaped(center: Pos2, side: Vec2, grab: f32, across: f32, p: Pos2, snap: boo
     }
 }
 
+/// One picture of a frame put together on the processor: its pixels, its source's size, where it
+/// is, how much of it shows and how it blends.
+type Sheet = (Arc<ColorImage>, [f64; 2], Transform, f32, Blend);
+
+/// What a frame put together on the processor was made of: the same pictures in the same places
+/// make the same frame.
+struct Sheets {
+    pictures: Vec<Sheet>,
+    outline: Outline,
+    pixels: [f64; 2],
+}
+
+impl PartialEq for Sheets {
+    /// The same frames, as long as they are held here: no other can be made where one of them is.
+    fn eq(&self, other: &Self) -> bool {
+        let same = |a: &Sheet, b: &Sheet| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4;
+        self.outline == other.outline
+            && self.pixels == other.pixels
+            && self.pictures.len() == other.pictures.len()
+            && self.pictures.iter().zip(&other.pictures).all(|(a, b)| same(a, b))
+    }
+}
+
+/// The pictures from the lowest up to the topmost that blends, put together on the processor: egui
+/// only lays one picture over another.
+struct Composite {
+    sheets: Sheets,
+    texture: TextureHandle,
+}
+
+/// How many pixels across and down a frame put together on the processor has, for a result of
+/// `pixels`.
+fn composed_size(pixels: [f64; 2]) -> [usize; 2] {
+    let scale = (COMPOSED_SHORT_SIDE / pixels[0].min(pixels[1])).min(1.0);
+    pixels.map(|side| (side * scale).round().max(1.0) as usize)
+}
+
 #[derive(Default)]
 pub struct Canvas {
     drag: Option<Drag>,
@@ -657,9 +704,33 @@ pub struct Canvas {
     held: Option<u64>,
     menu: Menu,
     wheel: WheelMode,
+    composite: Option<Composite>,
 }
 
 impl Canvas {
+    /// `layers`, the lowest first, put together on the processor as the file has them: a texture of
+    /// the whole frame. Made again only when they change.
+    fn composed(&mut self, ctx: &egui::Context, layers: &[&Layer], outline: Outline, pixels: [f64; 2]) -> &TextureHandle {
+        let pictures = layers.iter().filter_map(|layer| Some((Arc::clone(layer.image.as_ref()?), layer.size, layer.transform, layer.opacity, layer.blend))).collect();
+        let sheets = Sheets { pictures, outline, pixels };
+        if self.composite.as_ref().is_none_or(|composite| composite.sheets != sheets) {
+            let list: Vec<blend::Sheet> = sheets
+                .pictures
+                .iter()
+                .map(|(image, size, transform, opacity, blend)| blend::Sheet { image, source: *size, transform: *transform, opacity: f64::from(*opacity), blend: *blend })
+                .collect();
+            let image = blend::compose(&list, outline, pixels, composed_size(pixels));
+            match &mut self.composite {
+                Some(composite) => {
+                    composite.texture.set(image, TextureOptions::LINEAR);
+                    composite.sheets = sheets;
+                }
+                None => self.composite = Some(Composite { sheets, texture: ctx.load_texture("composed frame", image, TextureOptions::LINEAR) }),
+            }
+        }
+        &self.composite.as_ref().expect("made above").texture
+    }
+
     /// Switches what the plain wheel does: the picture's Scale or the view's Zoom. What its key does.
     pub fn toggle_wheel(&mut self) {
         self.wheel = match self.wheel {
@@ -918,7 +989,15 @@ impl Canvas {
         let circle = (outline.mask == Mask::Circle).then(|| circle_points(frame.center(), frame.width() / 2.0));
         let cut = circle.as_deref();
         paint_area(&inside, frame, cut, Color32::BLACK);
-        for layer in layers.iter().filter(|layer| layer.apart.is_none()) {
+        // Up to the topmost picture that blends, they are put together on the processor; egui lays
+        // the rest over that.
+        let seen: Vec<&Layer> = layers.iter().filter(|layer| layer.apart.is_none()).collect();
+        let composed = seen.iter().rposition(|layer| !layer.blend.is_normal()).map_or(0, |top| top + 1);
+        if composed > 0 {
+            let texture = self.composed(ui.ctx(), &seen[..composed], outline, pixels);
+            inside.add(frame_picture(texture, frame, cut));
+        }
+        for layer in &seen[composed..] {
             paint_layer(&inside, &board, layer, cut);
         }
         let apart = selected.filter(|&i| editing && layers[i].apart.is_some());
@@ -1148,6 +1227,23 @@ fn picture_shape(board: &Board, layer: &Layer, texture: &TextureHandle, tint: Co
         mesh.vertices.push(Vertex { pos, uv: board.uv(layer, pos), color: tint });
     }
     for i in 2..points.len() {
+        mesh.add_triangle(0, i as u32 - 1, i as u32);
+    }
+    Shape::mesh(mesh)
+}
+
+/// A picture of the whole frame on it: all of `frame`, or what of it is in the circle `cut`.
+fn frame_picture(texture: &TextureHandle, frame: Rect, cut: Option<&[Pos2]>) -> Shape {
+    let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let Some(circle) = cut else {
+        return Shape::image(texture.id(), frame, full, Color32::WHITE);
+    };
+    let mut mesh = Mesh::with_texture(texture.id());
+    for &pos in circle {
+        let uv = pos2((pos.x - frame.left()) / frame.width(), (pos.y - frame.top()) / frame.height());
+        mesh.vertices.push(Vertex { pos, uv, color: Color32::WHITE });
+    }
+    for i in 2..circle.len() {
         mesh.add_triangle(0, i as u32 - 1, i as u32);
     }
     Shape::mesh(mesh)
@@ -1389,7 +1485,7 @@ mod tests {
     const PIXELS: [f64; 2] = [1920.0, 1080.0];
 
     fn layer(transform: Transform) -> Layer {
-        Layer { texture: None, size: [W, H], transform, opacity: 1.0, live: true, apart: None, key: None }
+        Layer { texture: None, image: None, blend: Blend::Normal, size: [W, H], transform, opacity: 1.0, live: true, apart: None, key: None }
     }
 
     /// A quarter of the frame across, 60 px in from its right edge and 30 px down from its top.

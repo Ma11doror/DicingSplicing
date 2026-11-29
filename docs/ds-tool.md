@@ -121,10 +121,11 @@ the command line, or numbers of seconds; `"fit": true` is `--fit`.
 - The text: what was done, then the project. With `--json`, the same as an object: `done`, and
   `project` with `name`, `frame`, `ratio`, `clips` (each with `number`, `name`, `start`, `length`,
   `file`, `from` and `to`, in seconds, `speed`, `slow_motion`, `holds`, `still`, `image`, and
-  `bars`, true for a picture shown whole with black bars, and `anchor`, the point of the frame that
-  a picture the editor made smaller than it keeps to, such as `top right`, or null), `length`,
-  `export`, `other_tracks` and
-  `warnings`. `check` adds `problems`. `slow_motion` are the parts of the file the clip plays at a
+  `bars`, true for a picture shown whole with black bars, `anchor`, the point of the frame that
+  a picture the editor made smaller than it keeps to, such as `top right`, or null, `opacity`, how
+  much of the picture shows, from 0 to 1, and `blend_mode`, how it mixes with the tracks under it:
+  `normal`, or another mode such as `screen` or `soft light`), `length`, `export`, `other_tracks`
+  and `warnings`. `check` adds `problems`. `slow_motion` are the parts of the file the clip plays at a
   speed of their own (Tempo, in the editor), each with `from` and `to` in the file and `speed`. `holds` are the frames the
   clip holds on the way, each with `at`, its moment in the file, and `seconds`, how long it is held.
   `still` is true for a clip that shows one picture all along, and `image` for one of an image;
@@ -160,7 +161,8 @@ the command line, or numbers of seconds; `"fit": true` is `--fit`.
   unless it is put in with `--fit`. `show` marks a clip shown whole: "with black bars". In the editor,
   Fit shows any clip whole and Bars makes the rest of the frame black: both are buttons of Transform in
   the Clip panel. A clip the editor laid smaller than the frame, kept to a point of it, is "anchored to
-  the top right", say.
+  the top right", say. One the editor made partly see-through, or set to blend with the tracks under
+  it, says that too: "at 60% opacity, blend mode Screen".
 - Recordings are linked, not copied: keep them where they are.
 - A clip can be made faster or slower in the editor (the Speed effect). `show` says so: "at ×2"; it
   is half as long then. `--from`, `--to` and `--at` are still times in its recording.

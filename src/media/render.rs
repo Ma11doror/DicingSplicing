@@ -5,7 +5,7 @@ use crate::core::export::{ExportSettings, FrameRate, Rate, VideoCodec, EVEN_LOUD
 use crate::core::preset::Preset;
 use crate::core::tools;
 use crate::media::geometry::{Mask, Outline, Transform};
-use crate::media::{color, Notify, SourceFile, SourceFiles, OVER_BLACK};
+use crate::media::{blend, color, Notify, SourceFile, SourceFiles, OVER_BLACK};
 use anyhow::{bail, Context, Result};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -168,7 +168,10 @@ fn pieces(sequence: &Sequence, fps: f64, sizes: Sizes) -> (Vec<Piece>, Vec<Layer
         }
         let middle = (pair[0] + pair[1]) / 2.0;
         let stack = sequence.stack_at(middle, sizes);
-        let clip = stack.first().copied();
+        // The lowest clip, unless less than all of it shows or it blends: then it mixes with the
+        // black of the frame, and is laid over a black piece like the clips over it.
+        let clip = stack.first().copied().filter(|&id| !sequence.clip(id).mixes());
+        let laid = if clip.is_some() { &stack[1..] } else { &stack[..] };
         let run = clip.map(|id| run_of(id, middle));
         match pieces.last_mut() {
             Some(last) if last.clip == clip && last_run == run => last.count = end - last.first,
@@ -176,7 +179,7 @@ fn pieces(sequence: &Sequence, fps: f64, sizes: Sizes) -> (Vec<Piece>, Vec<Layer
         }
         last_run = run;
         let mut going_on = Vec::new();
-        for &id in stack.iter().skip(1) {
+        for &id in laid {
             let run = run_of(id, middle);
             match open.iter().copied().find(|&i| layers[i].0.clip == id && layers[i].1 == run) {
                 Some(i) => {
@@ -620,8 +623,9 @@ fn canvas_frames(frames: &Frames, args: &mut Vec<OsString>, inputs: &mut usize, 
     Ok(filters.join(";"))
 }
 
-/// The frames of `layer`, timed to where they are in the result and ending in `[l{n}]`, and where
-/// their top left corner goes on the frame. None when none of its picture is on the frame.
+/// The frames of `layer`, as many as it has from 0, ending in `[l{n}]`: as much of its picture as
+/// its opacity says, the rest transparent. And where their top left corner goes on the frame. None
+/// when none of its picture is on the frame.
 fn layer_frames(frames: &Frames, args: &mut Vec<OsString>, inputs: &mut usize, layer: &Layer, n: usize) -> Result<Option<(String, [i64; 2])>> {
     let clip = frames.sequence.clip(layer.clip);
     let file = file_of(frames.files, clip)?;
@@ -637,8 +641,64 @@ fn layer_frames(frames: &Frames, args: &mut Vec<OsString>, inputs: &mut usize, l
         let Some((chain, at)) = placed_filter(w, h, &clip.transform, outline, frames.pixels) else { return Ok(None) };
         (clip_frames(frames, args, inputs, layer.clip, part, &Look { alpha: true, fades: true, placed: Some(chain) }, &raw)?, at)
     };
-    // The frames count from the result's start: before and after them, what is under passes on.
-    Ok(Some((format!("{filters};{raw}setpts=PTS+{}[l{n}]", layer.first), at)))
+    // Less than all of it: its alpha that much less, its fades and its edges with it. Rounded.
+    let opacity = clip.own_opacity();
+    let filters = if opacity < 1.0 {
+        format!("{filters};{raw}format=yuva420p,lut=a='val*{opacity:.6}+0.5'[l{n}]")
+    } else {
+        format!("{filters};{raw}null[l{n}]")
+    };
+    Ok(Some((filters, at)))
+}
+
+/// Lays `[l{n}]`, the frames of `layer` with their top left corner at `at`, over `under`, the
+/// result's frames, `total` of them, by the clip's blend mode, ending in `out`. Normal is ffmpeg's
+/// `overlay`, the layer's frames moved to where they are in the result: before and after them what
+/// is under passes on. Another mode puts the layer on a transparent frame of its own and mixes it
+/// with what is under it by `lut2`, then takes as much of that as the layer's alpha says, by
+/// `maskedmerge`. Only the layer's own frames of what is under go through that: they are cut out,
+/// and the frames before and after them are joined to them again.
+fn laid_over(under: &str, n: usize, layer: &Layer, at: [i64; 2], frames: &Frames, total: u64, out: &str) -> String {
+    let [x, y] = at;
+    let mode = frames.sequence.clip(layer.clip).blend;
+    let Some(lut) = blend::lut2(mode) else {
+        return format!("[l{n}]setpts=PTS+{}[l{n}t];{under}[l{n}t]overlay=x={x}:y={y}:eof_action=pass:format=auto,format=yuv420p{out}", layer.first);
+    };
+    let [px, py] = frames.pixels;
+    let (first, end) = (layer.first, layer.first + layer.count);
+    let mut steps = vec![
+        format!("color=c=black@0:s={px}x{py}:r={},format=gbrap,trim=end_frame={}[x{n}k]", frames.fps, layer.count),
+        format!("[x{n}k][l{n}]overlay=x={x}:y={y}:format=gbrp,format=gbrap,split[x{n}c][x{n}m]"),
+        format!("[x{n}c]format=gbrp[x{n}s]"),
+        format!("[x{n}m]alphaextract,format=gbrp[x{n}a]"),
+    ];
+    // What is under it: the frames before the layer's, its own, and those after.
+    let (before, after) = (first > 0, end < total);
+    let parts = 1 + usize::from(before) + usize::from(after);
+    let own = format!("trim=start_frame={first}:end_frame={end},setpts=PTS-STARTPTS,format=gbrp,split[u{n}x][u{n}y]");
+    if parts == 1 {
+        steps.push(format!("{under}format=gbrp,split[u{n}x][u{n}y]"));
+    } else {
+        let labels: String = (0..parts).map(|part| format!("[u{n}p{part}]")).collect();
+        steps.push(format!("{under}split={parts}{labels}"));
+        let mut part = 0;
+        if before {
+            steps.push(format!("[u{n}p0]trim=end_frame={first}[u{n}before]"));
+            part += 1;
+        }
+        steps.push(format!("[u{n}p{part}]{own}"));
+        if after {
+            steps.push(format!("[u{n}p{}]trim=start_frame={end},setpts=PTS-STARTPTS[u{n}after]", part + 1));
+        }
+    }
+    steps.push(format!("[u{n}x][x{n}s]{lut}[u{n}m]"));
+    let mixed = if parts == 1 { out.to_owned() } else { format!("[u{n}own]") };
+    steps.push(format!("[u{n}y][u{n}m][x{n}a]maskedmerge,format=yuv420p{mixed}"));
+    if parts > 1 {
+        let joined = format!("{}{mixed}{}", if before { format!("[u{n}before]") } else { String::new() }, if after { format!("[u{n}after]") } else { String::new() });
+        steps.push(format!("{joined}concat=n={parts}:v=1:a=0{out}"));
+    }
+    steps.join(";")
 }
 
 /// Whether the picture of `id` covers the whole frame, as far as its file says.
@@ -677,12 +737,13 @@ fn picture_graph(frames: &Frames, args: &mut Vec<OsString>, inputs: &mut usize, 
     if pieces.len() > 1 {
         graph.push(format!("{labels}concat=n={}:v=1:a=0{bottom}", pieces.len()));
     }
+    let total = pieces.iter().map(|piece| piece.count).sum();
     let mut under = bottom;
     for (n, layer) in layers.iter().enumerate() {
-        let Some((filters, [x, y])) = layer_frames(frames, args, inputs, layer, n)? else { continue };
+        let Some((filters, at)) = layer_frames(frames, args, inputs, layer, n)? else { continue };
         graph.push(filters);
         let out = if n + 1 == layers.len() { "[v]".to_owned() } else { format!("[over{n}]") };
-        graph.push(format!("{under}[l{n}]overlay=x={x}:y={y}:eof_action=pass:format=auto,format=yuv420p{out}"));
+        graph.push(laid_over(&under, n, layer, at, frames, total, &out));
         under = out;
     }
     Ok(())
@@ -1875,7 +1936,7 @@ mod tests {
         let level = |t: f64| mean_level(&rgb_at(&path, t, 320, 180));
         let clip = s.clip(id);
         for t in [0.24, 1.0, 1.76, 3.0] {
-            let want = 128.0 * clip.opacity(t);
+            let want = 128.0 * clip.opacity_at(t);
             assert!((level(t) - want).abs() < 12.0, "at {t} s: {} instead of {want}", level(t));
         }
         // Silent while held; after it, at the level the fade has got to.
@@ -2310,6 +2371,78 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Pictures that blend, or of which less than all shows, mix with what is under them as the
+    /// preview's tables say, from the first of their frames to the last; with black where nothing is.
+    #[test]
+    fn blending_pictures_mix_with_what_is_under_them() {
+        use crate::core::edit::Blend;
+        use crate::media::blend::{merge, table};
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = temp_dir("blending");
+        let paths = [("gray.mp4", "0x808080"), ("warm.mp4", "0xc04020")].map(|(name, color)| make_solid(&dir, name, color, 25, (320, 180), None));
+        let solid = MediaInfo { width: 320, height: 180, fps: Rational { num: 25, den: 1 }, has_audio: false, ..info(10.0) };
+        let files: SourceFiles = paths.iter().enumerate().map(|(id, path)| (id as SourceId, SourceFile { path: path.clone(), info: solid.clone() })).collect();
+        // Gray 0..3 s at the bottom. Over it, warm: 1..2 s on all of the frame in Screen; 2..3 s in
+        // the top left quarter, Multiply at half. Then over nothing: 3..4 s in Screen, 4..5 s in
+        // Multiply.
+        let mut s = Sequence::new(Clip::of(0, "gray".into(), 3.0));
+        s.output = Output { preset: PresetId::Landscape, ..Output::default() };
+        s.settings.size = OutputSize::LongSide(640);
+        s.settings.rate = Rate::Quality(10);
+        s.settings.speed = Speed::Veryfast;
+        s.settings.audio_codec = AudioCodec::None;
+        s.settings.frame_rate = FrameRate::Fixed(25.0);
+        s.settings.fades = (0.0, 0.0);
+        let (outline, pixels, w, h) = (s.output.outline(), [640.0, 360.0], 320.0, 180.0);
+        let warm = |start: f64, blend: Blend| Clip { start, blend, ..Clip::of(1, "warm".into(), 1.0) };
+        let mut corner = Clip { opacity: 0.5, ..warm(2.0, Blend::Multiply) };
+        corner.transform = Transform::default().placed(w, h, outline, pixels, [-160.0, -90.0], 320.0);
+        let clips = vec![warm(1.0, Blend::Screen), corner, warm(3.0, Blend::Screen), warm(4.0, Blend::Multiply)];
+        s.tracks.push(Track { id: 1, clips, ..Track::default() });
+        s.export = Span { start: 0.0, end: 5.0 };
+
+        let plan = plan(&files, &s, &dir.join("graph.mp4")).unwrap();
+        let graph = plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        assert!(graph.contains("trim=start_frame=25:end_frame=50") && graph.contains("maskedmerge"), "only its own frames mix: {graph}");
+
+        let path = render_all(&files, &s, &dir.join("blending.mp4"));
+        let color_at = |t: f64, x: usize, y: usize| {
+            let rgb = rgb_at(&path, t, 640, 360);
+            let i = (y * 640 + x) * 3;
+            [rgb[i], rgb[i + 1], rgb[i + 2]]
+        };
+        // The two as the file has them: gray alone, and warm in Screen over black, which is itself.
+        let (gray, warm) = (color_at(0.5, 320, 180), color_at(3.5, 320, 180));
+        let near = |got: [u8; 3], want: [u8; 3], what: &str| {
+            assert!(got.iter().zip(want).all(|(got, want)| (i32::from(*got) - i32::from(want)).abs() <= 4), "{what}: the file has {got:?}, the tables {want:?}");
+        };
+        let mixed = |mode: Blend, mask: u8| [0, 1, 2].map(|c| merge(gray[c], table(mode)[usize::from(gray[c]) << 8 | usize::from(warm[c])], mask));
+        near(color_at(0.96, 320, 180), gray, "the frame before it");
+        near(color_at(1.0, 320, 180), mixed(Blend::Screen, 255), "its first frame");
+        near(color_at(1.96, 320, 180), mixed(Blend::Screen, 255), "its last frame");
+        near(color_at(2.5, 160, 90), mixed(Blend::Multiply, 128), "half of it, multiplied in");
+        near(color_at(2.5, 480, 270), gray, "past it");
+        near(color_at(4.5, 320, 180), [0, 0, 0], "multiplied with black");
+
+        // The preview puts the same frame together from the two pictures, the corner's edge where
+        // the file has it.
+        let flat = |rgb: [u8; 3]| egui::ColorImage::new([32, 18], egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+        let (gray_image, warm_image) = (flat(gray), flat(warm));
+        let (base, corner) = (&s.tracks[0].clips[0], &s.tracks[1].clips[1]);
+        let sheets = [
+            blend::Sheet { image: &gray_image, source: [w, h], transform: base.transform, opacity: base.opacity_at(2.5), blend: base.blend },
+            blend::Sheet { image: &warm_image, source: [w, h], transform: corner.transform, opacity: corner.opacity_at(2.5), blend: corner.blend },
+        ];
+        let preview = blend::compose(&sheets, outline, pixels, [640, 360]);
+        for (x, y) in [(160, 90), (480, 270), (318, 178), (322, 182)] {
+            let [r, g, b, _] = preview.pixels[y * 640 + x].to_array();
+            near(color_at(2.5, x, y), [r, g, b], &format!("the preview's frame at {x}, {y}"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The mean colour of a frame, as red, green and blue.
     fn mean_color(path: &Path, t: f64, width: u32, height: u32) -> [f64; 3] {
         let rgb = rgb_at(path, t, width, height);
@@ -2532,7 +2665,7 @@ mod tests {
         let full = level(2.0);
         assert!((full - 128.0).abs() < 12.0, "whole: {full}");
         for t in [0.0, 0.5, 1.0, 1.5, 2.5, 3.0, 3.5] {
-            let want = full * s.clip(id).opacity(t);
+            let want = full * s.clip(id).opacity_at(t);
             assert!((level(t) - want).abs() < 6.0, "at {t} s: {}, should be {want:.1}", level(t));
         }
         // The sound goes by the same curves: a quarter of the way in at 1 s, not a half.
@@ -2547,7 +2680,7 @@ mod tests {
         let path = render_all(&files, &s, &dir.join("over.mp4"));
         let top = ClipId { track: 1, index: 0 };
         for t in [0.5, 1.0, 1.5] {
-            let a = s.clip(top).opacity(t);
+            let a = s.clip(top).opacity_at(t);
             let want = [255.0 * (1.0 - a) + 128.0 * a, 128.0 * a, 128.0 * a];
             let got = mean_color(&path, t, 320, 180);
             assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 20.0), "at {t} s: {got:?}, should be {want:?}");

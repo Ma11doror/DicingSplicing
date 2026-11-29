@@ -68,6 +68,11 @@ Step by step, with pictures: [Working with sound](#working-with-sound).
   edges too, over the clips on the tracks under it. Drag it and its corners in the preview, or type
   its place, Scale and Size; its anchor keeps it at its corner or edge in other formats, and it
   grows from there.
+- Opacity and blend modes, in the Clip panel: how much of a clip's picture shows, and how it mixes
+  with the tracks under it. Normal, Darken, Multiply, Color burn, Lighten, Screen, Color dodge, Add,
+  Overlay, Soft light, Hard light, Difference and Exclusion, as in Premiere and Photoshop: Screen
+  lays light or fire shot on black over the picture, Multiply lays shadows, paper or dust. Where
+  nothing is under a picture, it mixes with black.
 - Show the frames of other platforms inside the main one, to make a cut that fits them all.
 
 **Effects on each clip**

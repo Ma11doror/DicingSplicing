@@ -8,7 +8,7 @@
 //! frame, and the main clip's whole picture with its handles: there pictures are picked, moved,
 //! resized and turned.
 
-use crate::core::edit::{speed_text, Clip, ClipId, ClipKey, Color, Copied, Curve, Edge, Effect, Run, Sequence, SourceId, Span, Speed, TrackId, TrackKind, FREEZE_LENGTH, SLOW_MOTION_FACTOR, SLOW_MOTION_SECONDS};
+use crate::core::edit::{speed_text, Blend, Clip, ClipId, ClipKey, Color, Copied, Curve, Edge, Effect, Run, Sequence, SourceId, Span, Speed, TrackId, TrackKind, FREEZE_LENGTH, SLOW_MOTION_FACTOR, SLOW_MOTION_SECONDS};
 use crate::core::selection::Selection;
 use crate::core::history::History;
 use crate::core::lock::EditorLock;
@@ -81,6 +81,7 @@ struct Drawn {
     source: SourceId,
     transform: Transform,
     size: [f64; 2],
+    blend: Blend,
 }
 
 pub struct Editor {
@@ -1329,27 +1330,37 @@ impl Editor {
         for &id in &stack {
             let clip = self.sequence.clip(id);
             let track = self.sequence.tracks[id.track].id;
-            let (opacity, size) = (clip.opacity(t) as f32, self.size_of(clip.source));
-            if let (Some(texture), Some(size)) = (self.layers.get(&track).and_then(|picture| picture.of(clip.source)).cloned(), size) {
-                self.drawn.insert(track, Drawn { source: clip.source, transform: clip.transform, size });
-                layers.push((Layer { texture: Some(texture), size, transform: clip.transform, opacity, live: true, apart: None, key: Some(clip.key()) }, Some(id)));
+            let (opacity, size) = (clip.opacity_at(t) as f32, self.size_of(clip.source));
+            let picture = self.layers.get(&track);
+            if let (Some(texture), Some(size)) = (picture.and_then(|picture| picture.of(clip.source)).cloned(), size) {
+                let image = picture.and_then(|picture| picture.image_of(clip.source)).cloned();
+                self.drawn.insert(track, Drawn { source: clip.source, transform: clip.transform, size, blend: clip.blend });
+                let layer = Layer { texture: Some(texture), image, blend: clip.blend, size, transform: clip.transform, opacity, live: true, apart: None, key: Some(clip.key()) };
+                layers.push((layer, Some(id)));
                 continue;
             }
             let ready = self.library.cache(clip.source).is_some_and(|cache| cache.frames.get(frame_at(cache, clip.picture_time(t))).is_some());
             let kept = self.drawn.get(&track).copied().filter(|_| ready).and_then(|drawn| {
-                let texture = self.layers.get(&track).and_then(|picture| picture.of(drawn.source))?;
-                Some((drawn, texture.clone()))
+                let picture = picture?;
+                Some((drawn, picture.of(drawn.source)?.clone(), picture.image_of(drawn.source).cloned()))
             });
             layers.push(match kept {
-                Some((drawn, texture)) => (Layer { texture: Some(texture), size: drawn.size, transform: drawn.transform, opacity, live: false, apart: None, key: None }, None),
-                None => (Layer { texture: None, size: size.unwrap_or(NO_SIZE), transform: clip.transform, opacity, live: true, apart: None, key: Some(clip.key()) }, Some(id)),
+                Some((drawn, texture, image)) => {
+                    let layer = Layer { texture: Some(texture), image, blend: drawn.blend, size: drawn.size, transform: drawn.transform, opacity, live: false, apart: None, key: None };
+                    (layer, None)
+                }
+                None => {
+                    let layer = Layer { texture: None, image: None, blend: clip.blend, size: size.unwrap_or(NO_SIZE), transform: clip.transform, opacity, live: true, apart: None, key: Some(clip.key()) };
+                    (layer, Some(id))
+                }
             });
         }
         if let Some((id, note)) = self.apart_clip(&stack) {
             let clip = self.sequence.clip(id);
             let texture = self.apart.of(clip.source).cloned();
             let size = self.size_of(clip.source).unwrap_or(NO_SIZE);
-            layers.push((Layer { texture, size, transform: clip.transform, opacity: 1.0, live: true, apart: Some(note), key: Some(clip.key()) }, Some(id)));
+            let layer = Layer { texture, image: None, blend: Blend::Normal, size, transform: clip.transform, opacity: 1.0, live: true, apart: Some(note), key: Some(clip.key()) };
+            layers.push((layer, Some(id)));
         }
         layers
     }
@@ -1490,6 +1501,9 @@ impl Editor {
             frame_section.response.scroll_to_me(Some(egui::Align::Center));
             self.scroll_to = None;
         }
+        ui.separator();
+        ui.heading("Opacity");
+        opacity_editor(ui, self.sequence.clip_mut(id));
         ui.separator();
         }
 
@@ -1696,6 +1710,51 @@ fn sizes(library: &Library) -> impl Fn(SourceId) -> Option<[f64; 2]> + '_ {
 
 /// The picture's place on the result, in the result's pixels, its anchor, scale, size and angle,
 /// and quick ways to set them: for a picture `w`×`h` on a frame of `outline`, `pixels` large.
+/// How much of a clip's picture shows over what is under it, and how it mixes with that.
+fn opacity_editor(ui: &mut egui::Ui, clip: &mut Clip) {
+    egui::Grid::new("opacity").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+        ui.label("Opacity");
+        let mut percent = clip.own_opacity() * 100.0;
+        let slider = egui::Slider::new(&mut percent, 0.0..=100.0).fixed_decimals(0).suffix(" %");
+        if ui.add(slider).on_hover_text("How much of the picture shows over what is under it: less, and the tracks under it show through").changed() {
+            clip.opacity = percent / 100.0;
+        }
+        ui.end_row();
+        ui.label("Blend mode");
+        // Tall enough for all of them with the lines between their groups.
+        let chosen = egui::ComboBox::from_id_salt("blend mode").selected_text(clip.blend.name()).width(150.0).height(400.0).show_ui(ui, |ui| {
+            for (i, mode) in Blend::ALL.into_iter().enumerate() {
+                if i > 0 && mode.group() != Blend::ALL[i - 1].group() {
+                    ui.separator();
+                }
+                ui.selectable_value(&mut clip.blend, mode, mode.name()).on_hover_text(blend_hint(mode));
+            }
+        });
+        chosen.response.on_hover_text(blend_hint(clip.blend));
+        ui.end_row();
+    });
+    ui.label(RichText::new("Under 100 % or in a mode other than Normal, the tracks under the picture show through it. Where there is nothing under it, it mixes with black.").weak().small());
+}
+
+/// What a blend mode does, for its line in the list.
+fn blend_hint(mode: Blend) -> &'static str {
+    match mode {
+        Blend::Normal => "Normal: the picture lies over what is under it, as much of it as Opacity says",
+        Blend::Darken => "Darken: of the picture and what is under it, the darker, colour by colour. The picture's light parts drop out",
+        Blend::Multiply => "Multiply: darkens. White in the picture leaves what is under it as it is, black makes it black. For shadows, paper, dust and other textures",
+        Blend::ColorBurn => "Color burn: darkens more than Multiply, with more contrast and colour in the dark parts. White leaves what is under it as it is",
+        Blend::Lighten => "Lighten: of the picture and what is under it, the lighter, colour by colour. The picture's dark parts drop out",
+        Blend::Screen => "Screen: lightens. Black in the picture leaves what is under it as it is, white makes it white. For light leaks, flares, fire or smoke shot on black",
+        Blend::ColorDodge => "Color dodge: lightens more than Screen, with brighter highlights. Black leaves what is under it as it is",
+        Blend::Add => "Add: the two added up, lighter than Screen; the light parts burn out to white. Black leaves what is under it as it is",
+        Blend::Overlay => "Overlay: more contrast. Where what is under the picture is dark, the picture darkens it; where it is light, lightens it. Mid gray leaves it as it is",
+        Blend::SoftLight => "Soft light: like Overlay, gentler. The picture's light parts lighten what is under it a little, its dark parts darken it. Mid gray leaves it as it is",
+        Blend::HardLight => "Hard light: like Overlay, but by the picture's own light and dark: strong. Mid gray leaves what is under it as it is",
+        Blend::Difference => "Difference: how far apart the two are. Black leaves what is under it as it is, white turns it negative. Where two pictures are the same it is black: for lining them up",
+        Blend::Exclusion => "Exclusion: like Difference, softer, with less contrast",
+    }
+}
+
 fn transform_editor(ui: &mut egui::Ui, t: &mut Transform, [w, h]: [f64; 2], outline: Outline, pixels: [f64; 2]) {
     let place = t.placement(w, h, outline, pixels);
     let mut offsets = place.offsets(t.anchor, pixels);

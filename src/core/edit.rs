@@ -209,6 +209,84 @@ impl Color {
     }
 }
 
+/// How a clip's picture mixes with what is under it: red, green and blue each on its own, by the
+/// formulas of `media::blend`. Normal lays it over; the others are the blend modes of Premiere and
+/// Photoshop, in their groups: those that darken, those that lighten, those that add contrast and
+/// those that take one from the other. Where nothing is under the picture, it mixes with the black
+/// of the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blend {
+    #[default]
+    Normal,
+    Darken,
+    Multiply,
+    ColorBurn,
+    Lighten,
+    Screen,
+    ColorDodge,
+    Add,
+    Overlay,
+    SoftLight,
+    HardLight,
+    Difference,
+    Exclusion,
+}
+
+impl Blend {
+    /// All of them, as the list has them: Normal, then the groups one after another.
+    pub const ALL: [Blend; 13] = [
+        Blend::Normal,
+        Blend::Darken,
+        Blend::Multiply,
+        Blend::ColorBurn,
+        Blend::Lighten,
+        Blend::Screen,
+        Blend::ColorDodge,
+        Blend::Add,
+        Blend::Overlay,
+        Blend::SoftLight,
+        Blend::HardLight,
+        Blend::Difference,
+        Blend::Exclusion,
+    ];
+
+    pub fn is_normal(&self) -> bool {
+        *self == Blend::Normal
+    }
+
+    /// What it is called, in the editor and by ds-tool.
+    pub fn name(self) -> &'static str {
+        match self {
+            Blend::Normal => "Normal",
+            Blend::Darken => "Darken",
+            Blend::Multiply => "Multiply",
+            Blend::ColorBurn => "Color burn",
+            Blend::Lighten => "Lighten",
+            Blend::Screen => "Screen",
+            Blend::ColorDodge => "Color dodge",
+            Blend::Add => "Add",
+            Blend::Overlay => "Overlay",
+            Blend::SoftLight => "Soft light",
+            Blend::HardLight => "Hard light",
+            Blend::Difference => "Difference",
+            Blend::Exclusion => "Exclusion",
+        }
+    }
+
+    /// Which group of the list it is in: Normal alone, then those that darken, lighten, add contrast
+    /// and take one from the other.
+    pub fn group(self) -> usize {
+        match self {
+            Blend::Normal => 0,
+            Blend::Darken | Blend::Multiply | Blend::ColorBurn => 1,
+            Blend::Lighten | Blend::Screen | Blend::ColorDodge | Blend::Add => 2,
+            Blend::Overlay | Blend::SoftLight | Blend::HardLight => 3,
+            Blend::Difference | Blend::Exclusion => 4,
+        }
+    }
+}
+
 /// How fast a clip plays its source: 2 is twice as fast, so half as long on the timeline, and 0.5
 /// half as fast. Its sound keeps its pitch, like a video sped up on YouTube.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -446,6 +524,12 @@ pub struct Clip {
     pub source_out: f64,
     pub source_duration: f64,
     pub transform: Transform,
+    /// How much of its picture shows over what is under it, from 0 to 1, its fades aside.
+    #[serde(default = "full_opacity", skip_serializing_if = "is_full_opacity")]
+    pub opacity: f64,
+    /// How its picture mixes with what is under it.
+    #[serde(default, skip_serializing_if = "Blend::is_normal")]
+    pub blend: Blend,
     /// Sound level: 1 leaves it as it is.
     #[serde(default = "full_volume")]
     pub volume: f64,
@@ -478,6 +562,14 @@ fn full_volume() -> f64 {
     1.0
 }
 
+fn full_opacity() -> f64 {
+    1.0
+}
+
+fn is_full_opacity(opacity: &f64) -> bool {
+    *opacity == 1.0
+}
+
 impl Clip {
     /// The whole first source, from the start of the timeline.
     #[cfg(test)]
@@ -495,6 +587,8 @@ impl Clip {
             source_out: source_duration,
             source_duration,
             transform: Transform::default(),
+            opacity: full_opacity(),
+            blend: Blend::Normal,
             volume: full_volume(),
             muted: false,
             effects: Vec::new(),
@@ -954,7 +1048,8 @@ impl Clip {
     }
 
     /// Makes what changed from `before` to `after`, another clip, so in this one too: its fades, its
-    /// sound and a speed added; and when it is `seen`, its frame and its colour. What is set in the
+    /// sound and a speed added; and when it is `seen`, its frame, its opacity and blend mode, and its
+    /// colour. What is set in the
     /// Clip tab goes to all the picked clips so, each keeping what was not changed. Its timing stays,
     /// and so do the frames it holds and its slow motion, which are moments of its own recording. A
     /// new speed moves the clips after it: the sequence sets it.
@@ -973,6 +1068,8 @@ impl Clip {
             set(&mut own.mirror, was.mirror, now.mirror);
             set(&mut own.bars, was.bars, now.bars);
             set(&mut own.anchor, was.anchor, now.anchor);
+            set(&mut self.opacity, before.opacity, after.opacity);
+            set(&mut self.blend, before.blend, after.blend);
             match (before.color().copied(), after.color().copied()) {
                 (Some(_), None) => self.remove_color(),
                 (was, Some(now)) if was != Some(now) => {
@@ -1023,9 +1120,24 @@ impl Clip {
         (fade_in, fade_out)
     }
 
-    /// How much of the clip's picture shows at timeline time `t`, from 0 to 1, by its fades' curves.
-    pub fn opacity(&self, t: f64) -> f64 {
-        self.fade_level(t, |fade| fade.picture)
+    /// How much of the clip's picture shows at timeline time `t`, from 0 to 1: its opacity, less
+    /// while it fades, by its fades' curves.
+    pub fn opacity_at(&self, t: f64) -> f64 {
+        self.own_opacity() * self.fade_level(t, |fade| fade.picture)
+    }
+
+    /// Its opacity within 0 and 1; all of it for what is no number, written into a project file.
+    pub fn own_opacity(&self) -> f64 {
+        if self.opacity.is_nan() {
+            1.0
+        } else {
+            self.opacity.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Its picture does more than lie over what is under it: less than all of it shows, or it blends.
+    pub fn mixes(&self) -> bool {
+        self.own_opacity() < 1.0 || !self.blend.is_normal()
     }
 
     /// What the clip's fades multiply its sound by at `t`, besides its volume.
@@ -1294,13 +1406,15 @@ impl Sequence {
         visible.find_map(|(track, clips)| Some(ClipId { track, index: clips.clip_at(t)? }))
     }
 
-    /// Whether clip `id` hides everything under it at `t`: it does not fade there, and its picture,
-    /// or its black bars, cover all of the frame. A clip whose picture's size is not known yet covers
-    /// the frame.
+    /// Whether clip `id` hides everything under it at `t`: all of it shows there, not fading, it lies
+    /// over what is under it without blending, and its picture, or its black bars, cover all of the
+    /// frame. A clip whose picture's size is not known yet covers the frame.
     pub fn hides_below(&self, id: ClipId, t: f64, sizes: Sizes) -> bool {
         let clip = self.clip(id);
         let outline = self.output.outline();
-        clip.opacity(t) >= 1.0 && (clip.transform.bars || sizes(clip.source).is_none_or(|[w, h]| clip.transform.covers(w, h, outline)))
+        clip.opacity_at(t) >= 1.0
+            && clip.blend.is_normal()
+            && (clip.transform.bars || sizes(clip.source).is_none_or(|[w, h]| clip.transform.covers(w, h, outline)))
     }
 
     /// The clips seen at `t`, the lowest first: from the topmost one down to the first that hides
@@ -2936,7 +3050,7 @@ mod tests {
     fn fades_rise_and_fall_straight_and_fit_the_clip() {
         // A clip 10..20 s with a fade in of 2 s, picture and sound, and a fade out of 4 s, picture only.
         let mut clip = placed_clip();
-        assert_eq!((clip.opacity(10.0), clip.sound_fade(19.9)), (1.0, 1.0));
+        assert_eq!((clip.opacity_at(10.0), clip.sound_fade(19.9)), (1.0, 1.0));
         assert!(clip.add_fade(Edge::In));
         assert!(!clip.add_fade(Edge::In), "one fade in only");
         clip.set_fade_length(Edge::In, 2.0);
@@ -2946,8 +3060,8 @@ mod tests {
             fade.sound = false;
         }
         assert_eq!(clip.fade_lengths(), (2.0, 4.0));
-        assert_eq!((clip.opacity(10.0), clip.opacity(11.0), clip.opacity(12.0), clip.opacity(15.0)), (0.0, 0.5, 1.0, 1.0));
-        assert_eq!((clip.opacity(18.0), clip.opacity(20.0)), (0.5, 0.0));
+        assert_eq!((clip.opacity_at(10.0), clip.opacity_at(11.0), clip.opacity_at(12.0), clip.opacity_at(15.0)), (0.0, 0.5, 1.0, 1.0));
+        assert_eq!((clip.opacity_at(18.0), clip.opacity_at(20.0)), (0.5, 0.0));
         assert_eq!((clip.sound_fade(11.0), clip.sound_fade(18.0)), (0.5, 1.0));
         // Not longer than what the other fade leaves.
         clip.set_fade_length(Edge::In, 9.0);
@@ -2987,8 +3101,8 @@ mod tests {
         assert_eq!(clip.fade_curve(Edge::Out), Curve::Linear, "a new fade is linear");
         clip.set_fade_curve(Edge::In, Curve::EaseIn);
         clip.set_fade_curve(Edge::Out, Curve::EaseOut);
-        assert_eq!((clip.opacity(10.0), clip.opacity(11.0), clip.opacity(12.0)), (0.0, 0.25, 1.0));
-        assert_eq!((clip.opacity(16.0), clip.opacity(18.0), clip.opacity(20.0)), (1.0, 0.25, 0.0));
+        assert_eq!((clip.opacity_at(10.0), clip.opacity_at(11.0), clip.opacity_at(12.0)), (0.0, 0.25, 1.0));
+        assert_eq!((clip.opacity_at(16.0), clip.opacity_at(18.0), clip.opacity_at(20.0)), (1.0, 0.25, 0.0));
         assert_eq!(clip.sound_fade(11.0), 0.25, "the sound goes by the same curve");
     }
 
@@ -3095,8 +3209,8 @@ mod tests {
         let second = sequence.split(first, 14.0, 0.5).unwrap();
         let edges = |id| sequence.clip(id).effects.iter().filter_map(Effect::as_fade).map(|fade| fade.edge).collect::<Vec<_>>();
         assert_eq!((edges(first), edges(second)), (vec![Edge::In], vec![Edge::Out]));
-        assert_eq!(sequence.clip(second).opacity(20.0), 0.0);
-        assert_eq!(sequence.clip(first).opacity(14.0 - 1e-9), 1.0);
+        assert_eq!(sequence.clip(second).opacity_at(20.0), 0.0);
+        assert_eq!(sequence.clip(first).opacity_at(14.0 - 1e-9), 1.0);
     }
 
     #[test]
@@ -3129,6 +3243,60 @@ mod tests {
         assert_eq!(sequence.stack_at(3.5, &|_| None), [c]);
         // The pieces of a range, each with what is seen there.
         assert_eq!(sequence.layers(span(0.0, 10.0), full_hd), [(span(0.0, 3.0), vec![a]), (span(3.0, 4.0), vec![a, c]), (span(4.0, 10.0), vec![a])]);
+    }
+
+    #[test]
+    fn a_clip_not_all_there_or_blending_shows_what_is_under_it() {
+        use crate::core::preset::PresetId;
+        let mut sequence = Sequence::new(Clip::new("a".into(), 10.0));
+        sequence.output = Output { preset: PresetId::Landscape, ..Output::default() };
+        sequence.tracks.push(track_of(vec![Clip::of(1, "b".into(), 10.0)]));
+        let (a, b) = (ClipId { track: 0, index: 0 }, ClipId { track: 1, index: 0 });
+        let full_hd: Sizes = &|_| Some([1920.0, 1080.0]);
+        assert_eq!(sequence.stack_at(5.0, full_hd), [b]);
+        assert!(!sequence.clip(b).mixes());
+        // Less than all of it.
+        sequence.clip_mut(b).opacity = 0.6;
+        assert_eq!(sequence.stack_at(5.0, full_hd), [a, b]);
+        assert!(sequence.clip(b).mixes() && (sequence.clip(b).opacity_at(5.0) - 0.6).abs() < 1e-12);
+        // Its fades go from there.
+        sequence.clip_mut(b).add_fade(Edge::In);
+        assert!((sequence.clip(b).opacity_at(0.5) - 0.3).abs() < 1e-12);
+        sequence.clip_mut(b).remove_fade(Edge::In);
+        // All of it, blending.
+        sequence.clip_mut(b).opacity = 1.0;
+        sequence.clip_mut(b).blend = Blend::Screen;
+        assert_eq!(sequence.stack_at(5.0, full_hd), [a, b]);
+        // With black bars too: they blend with what is under them.
+        sequence.clip_mut(b).transform.bars = true;
+        assert_eq!(sequence.stack_at(5.0, full_hd), [a, b]);
+        // What is no number is all of it; past the ends, the end.
+        for (written, shown) in [(f64::NAN, 1.0), (1.5, 1.0), (-0.5, 0.0)] {
+            sequence.clip_mut(b).opacity = written;
+            assert_eq!(sequence.clip(b).own_opacity(), shown);
+        }
+
+        // What changed goes to the other picked clips, each keeping what was not changed.
+        let before = Clip::new("c".into(), 1.0);
+        let after = Clip { opacity: 0.25, ..before.clone() };
+        let mut other = Clip { blend: Blend::Multiply, ..Clip::new("d".into(), 1.0) };
+        other.take_changes(&before, &after, true);
+        assert_eq!((other.opacity, other.blend), (0.25, Blend::Multiply));
+        other.take_changes(&before, &Clip { blend: Blend::Difference, ..before.clone() }, false);
+        assert_eq!(other.blend, Blend::Multiply, "only for what is seen");
+
+        // Written only when it is not as usual, and read back.
+        let plain = serde_json::to_string(&before).unwrap();
+        assert!(!plain.contains("opacity") && !plain.contains("blend"), "{plain}");
+        let written = serde_json::to_string(&Clip { opacity: 0.5, blend: Blend::SoftLight, ..before.clone() }).unwrap();
+        assert!(written.contains("\"opacity\":0.5") && written.contains("\"blend\":\"soft_light\""), "{written}");
+        let back: Clip = serde_json::from_str(&written).unwrap();
+        assert_eq!((back.opacity, back.blend), (0.5, Blend::SoftLight));
+        let old: Clip = serde_json::from_str(&plain).unwrap();
+        assert_eq!((old.opacity, old.blend), (1.0, Blend::Normal));
+        // The list: Normal, then the groups one after another.
+        assert!(Blend::ALL.windows(2).all(|pair| pair[0].group() <= pair[1].group()));
+        assert_eq!(Blend::ALL.iter().filter(|mode| mode.group() == 0).count(), 1);
     }
 
     #[test]
@@ -3810,7 +3978,7 @@ mod tests {
         assert_eq!(clip.hold_at(6.0), None);
         // The fades are where they were, in the clip's own time; the colour is as it was.
         assert_eq!(clip.fade_lengths(), (1.0, 1.0));
-        assert!(clip.opacity(11.5) < 1.0 && clip.opacity(10.5) == 1.0 && clip.color().is_some());
+        assert!(clip.opacity_at(11.5) < 1.0 && clip.opacity_at(10.5) == 1.0 && clip.color().is_some());
         assert_eq!(clip.source_span(), span(0.0, 32.0), "its whole source, with the frame held");
         assert_eq!(sequence.tracks[1].clips[0].start, 12.0, "other tracks stay");
         assert_eq!(sequence.export, span(0.0, 22.0), "a fitted export range goes on fitting");
