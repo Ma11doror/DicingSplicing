@@ -27,7 +27,7 @@
 //! # The `source` kind brings in a video
 //!
 //! `dicing_splicing-<id> fetch --input <what the user typed> --out <folder>` does the work in `--out`,
-//! which is the plugin's own folder in the workspace, and ends with:
+//! which is the plugin's own folder among the downloaded videos (Settings tells where), and ends with:
 //!
 //! ```json
 //! { "event": "done", "path": "C:\\video.mp4", "name": "Project name", "meta": { "title": "Song" } }

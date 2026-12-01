@@ -11,8 +11,10 @@ First start
 Windows may say it protected your PC: the program is not signed. Choose "More info", then
 "Run anyway".
 
-The editor asks for a folder for your projects. It keeps the projects there, the frames it
-prepares for playback and the videos downloaded by link, so it needs some free space.
+A project is one file, NAME.dspr, wherever you save it, and it saves itself as you work. The
+frames the editor prepares for playback are in %LOCALAPPDATA%\DicingSplicing\cache, and the
+videos downloaded by link in Videos\DicingSplicing: Settings shows both, and how much space the
+frames take.
 
 Press F1 in the editor for the list of keys.
 

@@ -9,7 +9,7 @@ use crate::core::plugins::{Plugin, PluginKind};
 use crate::core::preset::Preset;
 use crate::core::settings::Settings;
 use crate::core::tools;
-use crate::core::workspace::folder_name;
+use crate::core::files::safe_name;
 use crate::media::geometry::Mask;
 use crate::media::render::{self, RenderJob, RenderStatus, RenderTask};
 use crate::media::{Notify, SourceFiles};
@@ -81,14 +81,14 @@ pub struct ExportEnv<'a> {
     /// The playhead, for saving a frame.
     pub position: f64,
     pub plugins: &'a [Plugin],
-    /// Nothing can be sent without a workspace, where plugins keep their notes.
-    pub publish: Option<PublishEnv<'a>>,
+    /// What the plugins that send files are told.
+    pub publish: PublishEnv<'a>,
 }
 
 #[derive(Default)]
 pub struct ExportPanel {
     project_name: String,
-    /// The project's folder for results.
+    /// The folder for results next to the project's file.
     renders: PathBuf,
     /// The file to export to, if the user chose one. Otherwise it goes to `renders`.
     path: Option<PathBuf>,
@@ -208,6 +208,13 @@ impl ExportPanel {
         Self { project_name: name.to_owned(), renders, path, with_shown, ..Self::default() }
     }
 
+    /// The project is called another name now, or its file is somewhere else: the results go
+    /// next to it, unless the user chose a file for them.
+    pub fn moved(&mut self, name: &str, renders: PathBuf) {
+        self.project_name = name.to_owned();
+        self.renders = renders;
+    }
+
     /// What a project keeps of this: the file, if the user chose one.
     pub fn saved_path(&self) -> Option<PathBuf> {
         self.path.clone()
@@ -221,7 +228,7 @@ impl ExportPanel {
     fn main_path(&self, sequence: &Sequence) -> PathBuf {
         self.path.clone().unwrap_or_else(|| {
             let frame = file_label(sequence.output.preset().name);
-            self.renders.join(format!("{} - {frame}.{}", folder_name(&self.project_name), sequence.settings.container.extension()))
+            self.renders.join(format!("{} - {frame}.{}", safe_name(&self.project_name), sequence.settings.container.extension()))
         })
     }
 
@@ -306,7 +313,7 @@ impl ExportPanel {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Save the frame")
             .add_filter("PNG", &["png"])
-            .set_file_name(format!("{} - frame {time:.2}s.png", folder_name(&self.project_name)));
+            .set_file_name(format!("{} - frame {time:.2}s.png", safe_name(&self.project_name)));
         let _ = fs::create_dir_all(&self.renders);
         if let Some(folder) = self.path.as_deref().and_then(Path::parent).or(Some(&self.renders)) {
             dialog = dialog.set_directory(folder);
@@ -623,7 +630,7 @@ impl ExportPanel {
 
     /// One menu for each plugin that sends files somewhere.
     fn publishing(&mut self, ui: &mut egui::Ui, sequence: &Sequence, env: &ExportEnv) {
-        let Some(publish) = &env.publish else { return };
+        let publish = &env.publish;
         for plugin in env.plugins.iter().filter(|plugin| plugin.kind == PluginKind::Publish) {
             let offer = offer(plugin, self.run.is_some(), self.exported.as_ref(), sequence);
             let section = self.sections.entry(plugin.id.clone()).or_insert_with(|| PublishSection::new(plugin.clone()));

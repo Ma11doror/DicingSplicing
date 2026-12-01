@@ -20,6 +20,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 cpal = "0.18.2"
 rfd = "0.17.2"
 
+# Where the user's Videos and Documents are: Windows may keep them on another drive, or in OneDrive.
+# The window's own libraries bring this crate along already.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+
 # Plugins are separate programs, and the editor finds them next to itself. `cargo build` builds them
 # too; `cargo run` builds only the editor, so after changing a plugin it takes `cargo build`.
 [workspace]

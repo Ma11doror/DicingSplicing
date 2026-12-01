@@ -1,12 +1,13 @@
-//! The window: settings, the workspace, opening projects and hosting the editor.
+//! The window: settings, opening projects and hosting the editor.
 
 use crate::core::crash;
 use crate::core::edit::Clip;
+use crate::core::lock;
+use crate::core::places;
 use crate::core::plugins::{self, Fetched, Plugin};
-use crate::core::project::{self, Project, PROJECT_FILE};
+use crate::core::project::{self, Project};
 use crate::core::settings::{self, Settings};
 use crate::core::tools;
-use crate::core::workspace::Workspace;
 use crate::media::probe;
 use crate::media::Notify;
 use crate::ui::editor::Editor;
@@ -14,10 +15,11 @@ use crate::ui::keys::KeysWindow;
 use crate::ui::plugins::SourceWindow;
 use crate::ui::settings::SettingsWindow;
 use crate::ui::start::{self, RecentProject, StartAction};
-use crate::ui::pick_video;
+use crate::ui::{ask_project_file, ask_project_to_open, pick_video};
 use anyhow::Result;
 use egui::Color32;
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -51,41 +53,41 @@ pub fn run() -> eframe::Result<()> {
     )
 }
 
-/// A project's folder, or its file.
+/// A project's file, an older project's `project.json`, or a folder with a project in it.
 fn is_project(path: &Path) -> bool {
-    path.is_dir() || path.file_name().is_some_and(|name| name == PROJECT_FILE)
+    path.is_dir() || project::is_project_file(path)
 }
 
-/// A new project, made in the background: its video has to be read first.
+/// A project made in the background: its video has to be read first.
 struct Opened {
     project: Project,
-    dir: PathBuf,
-    cache_root: PathBuf,
+    file: PathBuf,
 }
 
-/// A project to make from a video, in the background.
+/// A project to make from a video, in the background, into `file`.
 struct NewProject {
     video: PathBuf,
-    workspace: Workspace,
+    file: PathBuf,
+    /// What the video is called, when its file's name says little, as for a download.
     name: Option<String>,
     meta: BTreeMap<String, String>,
 }
 
 impl NewProject {
-    /// The project's folder appears only when its video has turned out to open.
+    /// The project's file is written only when its video has turned out to open.
     fn run(self) -> Result<Opened> {
-        let Self { video, workspace, name, meta } = self;
+        let Self { video, file, name, meta } = self;
         let video = std::path::absolute(&video).unwrap_or(video);
         let info = probe::probe(&video)?;
-        let name = name.unwrap_or_else(|| video.file_stem().map_or_else(|| "project".to_owned(), |stem| stem.to_string_lossy().into_owned()));
-        let dir = workspace.new_project_dir(&name)?;
+        let name = name.unwrap_or_else(|| video.file_stem().map_or_else(|| "video".to_owned(), |stem| stem.to_string_lossy().into_owned()));
         let first = Clip::whole(0, name.clone(), &info);
         let mut project = Project::new(name, video, first);
+        project.name = Project::name_in(&file);
         if let Some(source) = project.sources.first_mut() {
             source.meta = meta;
         }
-        project.save(&dir)?;
-        Ok(Opened { project, dir, cache_root: workspace.cache_dir() })
+        project.save(&file)?;
+        Ok(Opened { project, file })
     }
 }
 
@@ -94,12 +96,11 @@ pub struct EditorApp {
     settings_on_disk: Settings,
     settings_path: PathBuf,
     settings_window: SettingsWindow,
-    workspace: Option<Workspace>,
     editor: Option<Editor>,
     opening: Option<(String, Receiver<Result<Opened>>)>,
     recent: Vec<RecentProject>,
-    /// A video to open as soon as there is a workspace.
-    waiting_video: Option<PathBuf>,
+    /// What to open once the window is there: what the editor was started with.
+    starting_with: Option<PathBuf>,
     /// Videos dropped along with the one a project is being opened for: they join it once it is open.
     pending_sources: Vec<PathBuf>,
     plugins: Vec<Plugin>,
@@ -109,6 +110,8 @@ pub struct EditorApp {
     /// What the plugin's window brings in goes into the open project, not a new one.
     fetch_into_editor: bool,
     errors: Vec<String>,
+    /// Something worth knowing that is not an error, as where a video stays.
+    notice: Option<String>,
     /// An error report written since the user last looked: something broke last time.
     crash_report: Option<PathBuf>,
     keys_window: KeysWindow,
@@ -123,22 +126,6 @@ impl EditorApp {
         let mut errors: Vec<String> = problem.into_iter().collect();
         errors.extend([tools::FFMPEG, tools::FFPROBE].into_iter().filter_map(|tool| tools::check(tool).err()).map(|e| format!("{e:#}")));
 
-        // A folder that is gone (say, an unplugged drive) is not created again: that would look as
-        // if all the projects had disappeared.
-        let workspace = settings.workspace.as_deref().and_then(|root| {
-            if !root.is_dir() {
-                errors.push(format!("The projects folder {} is not there. Is it on a drive that's not connected?", root.display()));
-                return None;
-            }
-            match Workspace::open_or_create(root) {
-                Ok(workspace) => Some(workspace),
-                Err(error) => {
-                    errors.push(format!("{error:#}"));
-                    None
-                }
-            }
-        });
-
         // In the background: a plugin is a program that has to be run to find out what it is.
         let (found, finding_plugins) = mpsc::channel();
         let ctx = cc.egui_ctx.clone();
@@ -152,17 +139,18 @@ impl EditorApp {
             settings,
             settings_path,
             settings_window: SettingsWindow::default(),
-            workspace,
             editor: None,
             opening: None,
             recent: Vec::new(),
-            waiting_video: None,
+            // `dicing_splicing <file>`: also what "Open with" and dropping a file on the exe do.
+            starting_with: std::env::args_os().nth(1).map(PathBuf::from),
             pending_sources: Vec::new(),
             plugins: Vec::new(),
             finding_plugins: Some(finding_plugins),
             source_window: SourceWindow::default(),
             fetch_into_editor: false,
             errors,
+            notice: None,
             crash_report: None,
             keys_window: KeysWindow::default(),
         };
@@ -171,15 +159,11 @@ impl EditorApp {
             name != app.settings.crash_seen
         });
         app.refresh_recent();
-        // `dicing_splicing <video>`: also what "Open with" and dropping a file on the exe do.
-        if let Some(path) = std::env::args_os().nth(1) {
-            app.open_path(PathBuf::from(path), &cc.egui_ctx);
-        }
         app
     }
 
     fn refresh_recent(&mut self) {
-        self.recent = self.settings.recent.iter().map(|dir| RecentProject::read(dir)).collect();
+        self.recent = self.settings.recent.iter().map(|file| RecentProject::read(file)).collect();
     }
 
     fn start_opening(&mut self, label: String, job: NewProject, ctx: &egui::Context) {
@@ -195,10 +179,27 @@ impl EditorApp {
         self.opening = Some((label, receiver));
     }
 
-    fn show_project(&mut self, project: Project, dir: PathBuf, cache_root: PathBuf, ctx: &egui::Context) {
+    /// Where the frames are prepared: the folder of the settings, or the usual one while that is
+    /// not there, as on a drive that is not connected. The settings stay as they are.
+    fn frames_root(&mut self) -> PathBuf {
+        let wanted = self.settings.frames_folder();
+        let usual = settings::usual_frames_folder();
+        if wanted == usual || fs::create_dir_all(&wanted).is_ok() {
+            return wanted;
+        }
+        self.errors.push(format!(
+            "The folder for prepared frames, {}, is not there. Is it on a drive that's not connected? For now they are prepared in {}.",
+            wanted.display(),
+            usual.display()
+        ));
+        usual
+    }
+
+    fn show_project(&mut self, project: Project, file: PathBuf, ctx: &egui::Context) {
+        let cache_root = self.frames_root();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — {}", project.name, title())));
-        self.settings.remember_project(&dir);
-        self.editor = Some(Editor::new(project, dir, cache_root, ctx));
+        self.settings.remember_project(&file);
+        self.editor = Some(Editor::new(project, file, cache_root, ctx));
         let pending = std::mem::take(&mut self.pending_sources);
         if let Some(editor) = self.editor.as_mut().filter(|_| !pending.is_empty()) {
             editor.add_sources(pending);
@@ -229,46 +230,59 @@ impl EditorApp {
         self.open_path(first, ctx);
     }
 
-    /// Opens whatever was dropped or asked for: a project, or a video.
+    /// Opens whatever was dropped or asked for: a project, a folder with one in it, or a video, for
+    /// a new project.
     fn open_path(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if path.is_dir() {
-            self.open_project(path, ctx);
-        } else if path.file_name().is_some_and(|name| name == PROJECT_FILE) {
-            let dir = path.parent().map_or_else(PathBuf::new, Path::to_owned);
-            self.open_project(dir, ctx);
-        } else {
-            self.open_video(path, ctx);
-        }
-    }
-
-    /// Opens the project of this video, making one if there is none yet.
-    fn open_video(&mut self, video: PathBuf, ctx: &egui::Context) {
-        let Some(workspace) = &self.workspace else {
-            self.waiting_video = Some(video);
-            self.close_project(ctx);
+        if !is_project(&path) {
+            self.new_project(path, None, BTreeMap::new(), false, ctx);
             return;
-        };
-        match project::find_by_video(&workspace.projects_dir(), &video) {
-            Some(dir) => self.open_project(dir, ctx),
-            None => self.new_project(video, None, BTreeMap::new(), ctx),
+        }
+        match project::file_for(&path) {
+            Ok(file) => self.open_project(file, ctx),
+            Err(error) => {
+                self.errors.push(format!("{error:#}."));
+                self.pending_sources.clear();
+            }
         }
     }
 
     /// Opens what a plugin brought in, like any other video.
     fn open_fetched(&mut self, fetched: Fetched, ctx: &egui::Context) {
         let Fetched { path, name, meta } = fetched;
-        let existing = self.workspace.as_ref().and_then(|workspace| project::find_by_video(&workspace.projects_dir(), &path));
-        match existing {
-            Some(dir) => self.open_project(dir, ctx),
-            None => self.new_project(path, name, meta, ctx),
+        self.new_project(path, name, meta, true, ctx);
+    }
+
+    /// Where the dialog for a new project opens: the folder of the last project. The first time,
+    /// the video's, or Documents for a video a plugin brought in.
+    fn folder_for_new(&self, video: &Path, downloaded: bool) -> PathBuf {
+        let last = self.settings.recent.iter().find(|file| !project::is_old_file(file)).and_then(|file| file.parent()).filter(|folder| folder.is_dir());
+        match last {
+            Some(folder) => folder.to_owned(),
+            None if downloaded => places::documents(),
+            None => video.parent().map_or_else(places::documents, Path::to_owned),
         }
     }
 
-    fn new_project(&mut self, video: PathBuf, name: Option<String>, meta: BTreeMap<String, String>, ctx: &egui::Context) {
-        let Some(workspace) = self.workspace.clone() else { return };
+    /// Makes a project of a video: first asks where to save it, and makes nothing if the user does
+    /// not say.
+    fn new_project(&mut self, video: PathBuf, name: Option<String>, meta: BTreeMap<String, String>, downloaded: bool, ctx: &egui::Context) {
+        let label = name.clone().unwrap_or_else(|| video.file_stem().map_or_else(|| project::file_label(&video), |stem| stem.to_string_lossy().into_owned()));
+        let folder = self.folder_for_new(&video, downloaded);
+        let Some(file) = ask_project_file("Save the new project", &label, Some(&folder)) else {
+            if downloaded {
+                let folder = video.parent().unwrap_or(&video);
+                self.notice = Some(format!("No project was made. The video stays in {}.", folder.display()));
+            }
+            self.pending_sources.clear();
+            return;
+        };
         self.close_project(ctx);
-        let label = name.clone().unwrap_or_else(|| project::file_label(&video));
-        self.start_opening(label, NewProject { video, workspace, name, meta }, ctx);
+        if lock::held(&file) {
+            self.errors.push(format!("{} is open in another window of the editor. The new project needs another name.", file.display()));
+            self.pending_sources.clear();
+            return;
+        }
+        self.start_opening(label, NewProject { video, file, name, meta }, ctx);
     }
 
     fn poll_plugins(&mut self) {
@@ -280,48 +294,21 @@ impl EditorApp {
         }
     }
 
-    fn open_project(&mut self, dir: PathBuf, ctx: &egui::Context) {
+    fn open_project(&mut self, file: PathBuf, ctx: &egui::Context) {
         self.close_project(ctx);
-        let project = match Project::load(&dir) {
-            Ok(project) => project,
+        let file = std::path::absolute(&file).unwrap_or(file);
+        if lock::held(&file) {
+            self.errors.push(format!("{} is open in another window of the editor.", file.display()));
+            self.pending_sources.clear();
+            return;
+        }
+        match Project::load(&file) {
+            // Its videos are looked at in the editor: one that is not there is marked, not in the way.
+            Ok(project) => self.show_project(project, file, ctx),
             Err(error) => {
                 self.errors.push(format!("{error:#}"));
                 self.pending_sources.clear();
-                return;
             }
-        };
-        // The project's own workspace, if it is in one: its videos' frames are prepared there.
-        if let Some(workspace) = Workspace::containing(&dir) {
-            self.settings.workspace = Some(workspace.root.clone());
-            self.workspace = Some(workspace);
-        }
-        let Some(cache_root) = self.workspace.as_ref().map(Workspace::cache_dir) else {
-            self.errors.push(format!("{} is not in a projects folder. Choose one first.", dir.display()));
-            self.pending_sources.clear();
-            return;
-        };
-        // Its videos are looked at in the editor: one that is not there is marked, not in the way.
-        self.show_project(project, dir, cache_root, ctx);
-    }
-
-    fn choose_workspace(&mut self, ctx: &egui::Context) {
-        let mut dialog = rfd::FileDialog::new().set_title("Folder for your projects");
-        if let Some(current) = &self.workspace {
-            dialog = dialog.set_directory(&current.root);
-        }
-        let Some(root) = dialog.pick_folder() else { return };
-        match Workspace::open_or_create(&root) {
-            Ok(workspace) => {
-                self.settings.workspace = Some(root);
-                self.workspace = Some(workspace);
-            }
-            Err(error) => {
-                self.errors.push(format!("{error:#}"));
-                return;
-            }
-        }
-        if let Some(video) = self.waiting_video.take() {
-            self.open_video(video, ctx);
         }
     }
 
@@ -335,7 +322,7 @@ impl EditorApp {
         }
         let Some((label, _)) = self.opening.take() else { return };
         match result {
-            Ok(Ok(Opened { project, dir, cache_root })) => self.show_project(project, dir, cache_root, ctx),
+            Ok(Ok(Opened { project, file })) => self.show_project(project, file, ctx),
             Ok(Err(error)) => {
                 self.errors.push(format!("Can't open {label}: {error:#}"));
                 self.pending_sources.clear();
@@ -347,10 +334,9 @@ impl EditorApp {
 
     fn handle_start_action(&mut self, action: StartAction, ctx: &egui::Context) {
         match action {
-            StartAction::ChooseWorkspace => self.choose_workspace(ctx),
             StartAction::NewProject => {
                 if let Some(video) = pick_video() {
-                    self.new_project(video, None, BTreeMap::new(), ctx);
+                    self.new_project(video, None, BTreeMap::new(), false, ctx);
                 }
             }
             StartAction::OpenPlugin(i) => {
@@ -360,17 +346,19 @@ impl EditorApp {
                 }
             }
             StartAction::OpenProject => {
-                let mut dialog = rfd::FileDialog::new().set_title("Open a project");
-                if let Some(workspace) = &self.workspace {
-                    dialog = dialog.set_directory(workspace.projects_dir());
-                }
-                if let Some(dir) = dialog.pick_folder() {
-                    self.open_project(dir, ctx);
+                let folder = self.settings.recent.first().and_then(|file| file.parent()).map(Path::to_owned);
+                if let Some(file) = ask_project_to_open(folder.as_deref()) {
+                    self.open_project(file, ctx);
                 }
             }
-            StartAction::OpenRecent(dir) => self.open_project(dir, ctx),
-            StartAction::ForgetRecent(dir) => {
-                self.settings.forget_project(&dir);
+            StartAction::OpenRecent(file) => self.open_project(file, ctx),
+            StartAction::ShowRecent(file) => {
+                if let Err(error) = tools::reveal_file(&file) {
+                    self.errors.push(format!("{error:#}"));
+                }
+            }
+            StartAction::ForgetRecent(file) => {
+                self.settings.forget_project(&file);
                 self.refresh_recent();
             }
         }
@@ -380,6 +368,7 @@ impl EditorApp {
         let mut close = false;
         let mut open_settings = false;
         let mut open_keys = false;
+        let mut moved = None;
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -388,6 +377,9 @@ impl EditorApp {
                     if let Some(plugin) = editor.top_bar(ui, &self.plugins).and_then(|i| self.plugins.get(i)) {
                         self.source_window.open(plugin.clone());
                         self.fetch_into_editor = true;
+                    }
+                    if std::mem::take(&mut editor.moved) {
+                        moved = Some((editor.file().to_owned(), editor.name.clone()));
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -420,8 +412,21 @@ impl EditorApp {
             if let Some(i) = dismissed {
                 self.errors.remove(i);
             }
+            if let Some(notice) = self.notice.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("✖").clicked() {
+                        self.notice = None;
+                    }
+                    ui.label(notice);
+                });
+            }
             ui.add_space(4.0);
         });
+        if let Some((file, name)) = moved {
+            // Save as: the project goes on in another file.
+            self.settings.remember_project(&file);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} — {}", title())));
+        }
         if close {
             self.close_project(ctx);
         }
@@ -450,16 +455,21 @@ impl EditorApp {
 
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(path) = self.starting_with.take() {
+            self.open_path(path, ctx);
+        }
         self.poll_opening(ctx);
         self.poll_plugins();
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
 
         self.top_panel(ctx);
-        let workspace_root = self.workspace.as_ref().map(|workspace| workspace.root.clone());
-        if self.settings_window.show(ctx, &mut self.settings, workspace_root.as_deref(), &self.plugins) {
-            self.choose_workspace(ctx);
-        }
-        if let Some(fetched) = self.source_window.show(ctx, self.workspace.as_ref(), &self.settings) {
+        // The frames of the open project's videos stay when the others are cleared.
+        let in_use = match &self.editor {
+            Some(editor) if self.settings_window.is_open() => editor.source_paths(),
+            _ => Vec::new(),
+        };
+        self.settings_window.show(ctx, &mut self.settings, &self.plugins, &in_use);
+        if let Some(fetched) = self.source_window.show(ctx, &self.settings) {
             match &mut self.editor {
                 Some(editor) if self.fetch_into_editor => {
                     editor.add_source(fetched.path, fetched.name, fetched.meta);
@@ -472,11 +482,11 @@ impl eframe::App for EditorApp {
             self.open_dropped(dropped, ctx);
         }
         if let Some(editor) = &mut self.editor {
-            editor.ui(ctx, &self.plugins, self.workspace.as_ref(), &self.settings);
+            editor.ui(ctx, &self.plugins, &self.settings);
         } else if let Some((label, _)) = &self.opening {
             start::opening_screen(ctx, label);
         } else {
-            let action = start::start_screen(ctx, workspace_root.as_deref(), &self.recent, self.waiting_video.as_deref(), &self.plugins);
+            let action = start::start_screen(ctx, &self.recent, &self.plugins);
             if let Some(action) = action {
                 self.handle_start_action(action, ctx);
             }

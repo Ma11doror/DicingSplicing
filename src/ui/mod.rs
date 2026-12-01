@@ -13,8 +13,10 @@ pub mod timeline;
 pub mod viewer;
 
 use crate::core::edit::{Curve, Edge};
+use crate::core::files;
+use crate::core::project;
 use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, TextStyle, Ui};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "webm", "avi", "m4v"];
 pub const SOUND_EXTENSIONS: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus"];
@@ -93,6 +95,73 @@ pub fn pick_video() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// How long a path may be before its middle gives way to "…".
+const PATH_CHARS: usize = 60;
+
+/// A path as a list shows it: whole when it is short, otherwise its drive and the folders at its
+/// end, with "…" for those between. What tells one from another is at the end.
+pub fn short_path(folder: &str) -> String {
+    if folder.chars().count() <= PATH_CHARS {
+        return folder.to_owned();
+    }
+    let parts: Vec<&str> = folder.split(['\\', '/']).collect();
+    let head = parts.first().copied().unwrap_or_default();
+    let mut tail = Vec::new();
+    let mut length = head.chars().count() + 3;
+    for part in parts.iter().skip(1).rev() {
+        let longer = length + part.chars().count() + 1;
+        if longer > PATH_CHARS && !tail.is_empty() {
+            break;
+        }
+        length = longer;
+        tail.push(*part);
+    }
+    if tail.len() + 1 >= parts.len() {
+        // Nothing to leave out: one folder takes all the room.
+        return folder.to_owned();
+    }
+    tail.reverse();
+    format!("{head}\\…\\{}", tail.join("\\"))
+}
+
+/// Asks where to save a project, with `title` on the dialog: `name` is the file's name to start
+/// with, `folder` where the dialog opens. The file is a `.dspr` one, whatever was typed, and one that
+/// is there already is written over only if the user says so.
+pub fn ask_project_file(title: &str, name: &str, folder: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("DicingSplicing project", &[project::EXTENSION])
+        .set_file_name(format!("{}.{}", files::safe_name(name), project::EXTENSION));
+    if let Some(folder) = folder.filter(|folder| folder.is_dir()) {
+        dialog = dialog.set_directory(folder);
+    }
+    let chosen = dialog.save_file()?;
+    if chosen.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(project::EXTENSION)) {
+        return Some(chosen);
+    }
+    // The dialog asked about the name as it was typed: this one is another.
+    let file = files::beside(&chosen, project::EXTENSION);
+    let replace = || {
+        let question = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(title)
+            .set_description(format!("{} is there already. Replace it?", file.display()))
+            .set_buttons(rfd::MessageButtons::YesNo);
+        question.show() == rfd::MessageDialogResult::Yes
+    };
+    (!file.exists() || replace()).then_some(file)
+}
+
+/// Asks for a project to open, in `folder` to start with: a `.dspr` file, or the `project.json` of
+/// a project an older editor made.
+pub fn ask_project_to_open(folder: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title("Open a project").add_filter("DicingSplicing projects", &[project::EXTENSION, "json"]);
+    if let Some(folder) = folder.filter(|folder| folder.is_dir()) {
+        dialog = dialog.set_directory(folder);
+    }
+    dialog.pick_file()
+}
+
 /// Every kind of file a source can be: videos, sound files and images.
 fn media_extensions() -> Vec<&'static str> {
     VIDEO_EXTENSIONS.iter().chain(SOUND_EXTENSIONS).chain(IMAGE_EXTENSIONS).copied().collect()
@@ -121,4 +190,21 @@ pub fn pick_media_files() -> Vec<PathBuf> {
         .add_filter("All files", &["*"])
         .pick_files()
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_folder_keeps_its_drive_and_its_end() {
+        assert_eq!(short_path("D:\\Videos\\Lessons"), "D:\\Videos\\Lessons");
+        let long = "C:\\Users\\someone\\AppData\\Local\\Temp\\1643a0d0-9086-431c-92d6-c908bb539c0f\\scratchpad\\m27\\run\\projects";
+        let short = short_path(long);
+        assert_eq!(short, "C:\\…\\scratchpad\\m27\\run\\projects");
+        assert!(short.chars().count() <= PATH_CHARS);
+        // One folder longer than the room: it shows all the same.
+        let one = format!("E:\\{}", "x".repeat(80));
+        assert_eq!(short_path(&one), one);
+    }
 }

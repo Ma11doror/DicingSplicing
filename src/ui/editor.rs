@@ -11,11 +11,11 @@
 use crate::core::edit::{speed_text, Blend, Clip, ClipId, ClipKey, Color, Copied, Curve, Edge, Effect, Run, Sequence, SourceId, Span, Speed, TrackId, TrackKind, FREEZE_LENGTH, SLOW_MOTION_FACTOR, SLOW_MOTION_SECONDS};
 use crate::core::selection::Selection;
 use crate::core::history::History;
-use crate::core::lock::EditorLock;
+use crate::core::lock::{self, EditorLock};
 use crate::core::plugins::Plugin;
 use crate::core::project::{self, Project, Source, ViewState, RENDERS_FOLDER};
 use crate::core::settings::Settings;
-use crate::core::workspace::Workspace;
+use crate::core::tools;
 use crate::media::audio::{PlayRange, Segment, Sound};
 use crate::media::cache::Pcm;
 use crate::core::preset::Output;
@@ -30,14 +30,14 @@ use crate::ui::flash;
 use crate::ui::framing::Framing;
 use crate::ui::picture::{frame_at, Picture};
 use crate::ui::timeline::track_name;
-use crate::ui::{curve_choice, grip_dots, paint_curve, pick_media, pick_media_files};
+use crate::ui::{ask_project_file, curve_choice, grip_dots, paint_curve, pick_media, pick_media_files};
 use crate::ui::plugins::PublishEnv;
 use crate::ui::sources::{self, SourceAction, SourceRow, SourcesPanel};
 use crate::ui::timeline::{Has, Section, SourceSound, Timeline, TimelineEnv, Tool};
 use crate::ui::viewer::{self, Canvas, Layer, Scene};
 use egui::{Color32, Key, Modifiers, RichText};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +54,8 @@ const SIDE_PANEL_MIN_WIDTH: f32 = 340.0;
 const TAB_TEXT_SIZE: f32 = 17.0;
 /// How long after a change the project is saved, so that a series of changes is written once.
 const AUTOSAVE_SECONDS: f64 = 0.5;
+/// How long "Saved" shows next to the project's name after Ctrl+S.
+const SAVED_SECONDS: f64 = 1.0;
 const ERROR: Color32 = Color32::from_rgb(230, 80, 70);
 /// What a source without its file yet is drawn as: a 16:9 picture.
 const NO_SIZE: [f64; 2] = [16.0, 9.0];
@@ -88,7 +90,8 @@ pub struct Editor {
     // Dropped first: stops preparing frames.
     library: Library,
     pub name: String,
-    dir: PathBuf,
+    /// The project's file.
+    file: PathBuf,
     sources: Vec<Source>,
     /// Sources removed in this session: an undo can bring back a clip of one of them.
     removed: Vec<Source>,
@@ -97,6 +100,13 @@ pub struct Editor {
     /// Since when there are changes that are not on the disk.
     changed_since: Option<f64>,
     pub save_error: Option<String>,
+    /// What went wrong with the project's file otherwise, as showing it in its folder.
+    file_problem: Option<String>,
+    /// When Ctrl+S saved: "Saved" shows for a moment.
+    saved_at: Option<f64>,
+    /// The project went into another file, by Save as: the window's title and the recent projects
+    /// follow it.
+    pub moved: bool,
     player: Player,
     /// What the preview shows of each video track: the frame of its clip seen at the playhead.
     layers: BTreeMap<TrackId, Picture>,
@@ -152,19 +162,25 @@ pub struct Editor {
     slow_refused: Option<(ClipId, SlowRefused)>,
     /// The sound of the clips that play faster or slower, for playing them.
     stretcher: Stretcher,
-    /// Keeps ds-tool from changing the project while it is open here. Last, so that it goes last.
-    _lock: Option<EditorLock>,
+    /// Keeps ds-tool and other windows of the editor from changing the project while it is open
+    /// here, and anything from renaming its file. Last, so that it goes last.
+    lock: Option<EditorLock>,
+}
+
+/// The folder for results next to a project's file.
+fn renders_of(file: &Path) -> PathBuf {
+    file.parent().unwrap_or(Path::new(".")).join(RENDERS_FOLDER)
 }
 
 impl Editor {
-    /// Opens the project in the folder `dir`. Its videos are looked at in the background, and their
-    /// frames for the editor prepared in `cache_root`.
-    pub fn new(project: Project, dir: PathBuf, cache_root: PathBuf, ctx: &egui::Context) -> Self {
+    /// Opens the project in `file`. Its videos are looked at in the background, and their frames for
+    /// the editor prepared in `cache_root`.
+    pub fn new(project: Project, file: PathBuf, cache_root: PathBuf, ctx: &egui::Context) -> Self {
         let notify: Notify = {
             let ctx = ctx.clone();
             Arc::new(move || ctx.request_repaint())
         };
-        let lock = EditorLock::take(&dir);
+        let lock = EditorLock::take(&file);
         let mut library = Library::new(cache_root, notify.clone());
         for source in &project.sources {
             library.add(source.id, &source.path);
@@ -173,16 +189,19 @@ impl Editor {
         let Project { name, sources, sequence, view, .. } = project;
         let mut selection = Selection::default();
         selection.pick(&sequence, sequence.shown_at(view.playhead).or_else(|| sequence.clips().next().map(|(id, _)| id)));
-        let export = ExportPanel::for_project(&name, dir.join(RENDERS_FOLDER), view.export_path, view.export_shown_frames);
+        let export = ExportPanel::for_project(&name, renders_of(&file), view.export_path, view.export_shown_frames);
         Self {
             library,
             name,
-            dir,
+            file,
             sources,
             removed: Vec::new(),
             saved,
             changed_since: None,
             save_error: None,
+            file_problem: None,
+            saved_at: None,
+            moved: false,
             player: Player::new(),
             layers: BTreeMap::new(),
             apart: Picture::new("selected clip frame", notify.clone()),
@@ -215,8 +234,18 @@ impl Editor {
             freeze_refused: None,
             slow_refused: None,
             stretcher: Stretcher::new(notify.clone()),
-            _lock: lock,
+            lock,
         }
+    }
+
+    /// The project's file.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// The files of the project's videos.
+    pub fn source_paths(&self) -> Vec<PathBuf> {
+        self.sources.iter().chain(&self.removed).map(|source| source.path.clone()).collect()
     }
 
     /// The project as it is now.
@@ -245,14 +274,60 @@ impl Editor {
     }
 
     fn save(&mut self, project: Project) {
-        match project.save(&self.dir) {
+        // The file is held open while the project is: let go of while it is replaced.
+        let file = &self.file;
+        let written = match &mut self.lock {
+            Some(lock) => lock.while_replacing(|| project.save(file)),
+            None => project.save(file),
+        };
+        match written {
             Ok(()) => {
                 self.saved = project;
                 self.changed_since = None;
                 self.save_error = None;
             }
-            Err(error) => self.save_error = Some(format!("The project can't be saved: {error:#}")),
+            Err(error) => self.save_error = Some(format!("The project can't be saved: {error:#}. Save as, in the menu of its name, saves it somewhere else")),
         }
+    }
+
+    /// Saves at once, as Ctrl+S does in other editors: the project saves itself anyway.
+    fn save_now(&mut self, now: f64) {
+        self.flush();
+        if self.save_error.is_none() {
+            self.saved_at = Some(now);
+        }
+    }
+
+    /// Saves the project into another file, and goes on there. The file it was in stays as it was
+    /// saved last.
+    fn save_as(&mut self, now: f64) {
+        let folder = self.file.parent().map(Path::to_owned);
+        let Some(file) = ask_project_file("Save the project as", &self.name, folder.as_deref()) else { return };
+        if std::path::absolute(&file).ok() == std::path::absolute(&self.file).ok() {
+            self.save_now(now);
+            return;
+        }
+        if lock::held(&file) {
+            self.file_problem = Some(format!("{} is open in another window of the editor.", file.display()));
+            return;
+        }
+        let mut project = self.snapshot();
+        if let Err(error) = project.save(&file) {
+            self.file_problem = Some(format!("The project can't be saved as {}: {error:#}", file.display()));
+            return;
+        }
+        // The old file is let go when its lock is.
+        self.lock = EditorLock::take(&file);
+        self.name = Project::name_in(&file);
+        project.name = self.name.clone();
+        self.export.moved(&self.name, renders_of(&file));
+        self.file = file;
+        self.saved = project;
+        self.changed_since = None;
+        self.save_error = None;
+        self.file_problem = None;
+        self.saved_at = Some(now);
+        self.moved = true;
     }
 
     /// Saves a while after a change, once no gesture is going on.
@@ -287,7 +362,7 @@ impl Editor {
         }
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, plugins: &[Plugin], workspace: Option<&Workspace>, settings: &Settings) {
+    pub fn ui(&mut self, ctx: &egui::Context, plugins: &[Plugin], settings: &Settings) {
         self.take_in_media();
         self.files = self.library.files();
         self.fps = render::output_fps(&self.sequence, &self.files);
@@ -304,7 +379,7 @@ impl Editor {
 
         self.handle_keys(ctx);
         self.export.poll(ctx, settings);
-        self.side_panel(ctx, plugins, workspace, settings);
+        self.side_panel(ctx, plugins, settings);
         self.timeline_panel(ctx);
         self.preview_panel(ctx);
 
@@ -961,7 +1036,33 @@ impl Editor {
     /// The project's part of the top bar: its name, its sources and how their preparing goes.
     /// Returns the plugin to bring a video in with, when the user asked for one.
     pub fn top_bar(&mut self, ui: &mut egui::Ui, plugins: &[Plugin]) -> Option<usize> {
-        ui.label(RichText::new(&self.name).strong()).on_hover_text(self.dir.display().to_string());
+        let (mut show, mut save_as) = (false, false);
+        let menu = ui.menu_button(RichText::new(&self.name).strong(), |ui| {
+            show = ui.button("Show in folder").on_hover_text("The project's file, in the file manager").clicked();
+            save_as = ui.button("Save as…").on_hover_text("Save the project into another file, and go on there. This file stays as it is").clicked();
+            if show || save_as {
+                ui.close_menu();
+            }
+        });
+        menu.response.on_hover_text(self.file.display().to_string());
+        let now = ui.input(|i| i.time);
+        if show {
+            self.file_problem = tools::reveal_file(&self.file).err().map(|error| format!("{error:#}"));
+        }
+        if save_as {
+            self.save_as(now);
+        }
+        if let Some(at) = self.saved_at {
+            if now - at < SAVED_SECONDS {
+                ui.label(RichText::new("Saved").weak());
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(SAVED_SECONDS));
+            } else {
+                self.saved_at = None;
+            }
+        }
+        if let Some(problem) = &self.file_problem {
+            ui.colored_label(ERROR, problem);
+        }
         if self.sources_panel.viewer.playing {
             let (t, still_playing) = self.player.poll();
             self.sources_panel.viewer.position = t;
@@ -1112,6 +1213,9 @@ impl Editor {
         }
         if pressed(none, Key::F) {
             self.freeze_at_playhead();
+        }
+        if pressed(Modifiers::COMMAND, Key::S) {
+            self.save_now(ctx.input(|i| i.time));
         }
         if pressed(none, Key::S) {
             self.slow_motion_at_playhead();
@@ -1277,7 +1381,7 @@ impl Editor {
         });
     }
 
-    fn side_panel(&mut self, ctx: &egui::Context, plugins: &[Plugin], workspace: Option<&Workspace>, settings: &Settings) {
+    fn side_panel(&mut self, ctx: &egui::Context, plugins: &[Plugin], settings: &Settings) {
         let shown = self.framing.shown_presets(self.sequence.output);
         // The whole height of the window, one tab at a time. It keeps the name it had when it showed
         // the result: egui remembers its width by it.
@@ -1297,7 +1401,7 @@ impl Editor {
                     let no_meta = BTreeMap::new();
                     let main = self.sequence.main_source(&sizes(&self.library));
                     let meta = self.sources.iter().find(|source| Some(source.id) == main).map_or(&no_meta, |source| &source.meta);
-                    let publish = workspace.map(|workspace| PublishEnv { workspace, settings, name: &self.name, meta });
+                    let publish = PublishEnv { settings, name: &self.name, meta };
                     let env = ExportEnv { files: &self.files, shown: &shown, position: self.position, plugins, publish };
                     let before = self.sequence.output;
                     self.export.show(ui, &mut self.sequence, &env);

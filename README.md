@@ -15,8 +15,9 @@ yt-dlp come along in the same folder.
 - Windows 10 or 11, 64-bit.
 - The program is not signed, so on the first start Windows may say it protected your PC.
   Choose **More info**, then **Run anyway**.
-- On the first start the editor asks for a folder for your projects. The frames it prepares for
-  playback are kept there too, so it needs some free space.
+- A project is one file, `<name>.dspr`, wherever you save it, and it saves itself as you work.
+  The frames the editor prepares for playback take some free space: Settings shows how much, and
+  clears them.
 
 ## What it does
 
@@ -111,7 +112,8 @@ Step by step, with pictures: [Working with sound](#working-with-sound).
 
 ## Quick start
 
-1. On the start screen, **New project from a video…**, or drop a video on the window.
+1. On the start screen, **New project from a video…**, or drop a video on the window, and say where
+   to save the project: it is one file, named as you like, `.dspr`. From then on it saves itself.
 2. Open **Frames** at the top left and pick the main frame, such as *Telegram circle*. In the
    preview, drag the picture to place it in the frame, and its corners to resize it.
 3. More videos, music or images: **Sources**, then **Add video, sound or image…** (as many files as
@@ -183,6 +185,7 @@ Press **F1** in the editor for the list of keys.
 | Ctrl+A / Ctrl+Shift+A | Select all the clips / none |
 | Ctrl+Z | Undo |
 | Ctrl+Y, Ctrl+Shift+Z | Redo |
+| Ctrl+S | Save now: the project saves itself anyway, half a second after each change |
 | V or Esc | Select tool: pick, move and trim clips |
 | B | Blade tool: a click cuts a clip, with Shift every clip there |
 | Q | The picked picture's menu around the pointer: Fit, Fill, Bars, Reset |
@@ -240,7 +243,17 @@ choice. Keep the file to yourself: the token gives full control of the bot. It i
 
 ## Where things are
 
-- Projects, prepared frames and downloaded videos: the projects folder you chose (Settings).
+- Projects: where you saved them, each a `.dspr` file. **Open a project…** on the start screen
+  opens one, and so does dropping it on the window. The project's name at the top left of the
+  editor has **Show in folder** and **Save as…**. While a project is open, its file can't be
+  renamed or moved: close the project first. Exports go to a `renders` folder next to the project's
+  file, unless you choose another file for them.
+- Videos downloaded by link: `Videos\DicingSplicing`, a folder for each plugin. Frames prepared
+  for playback: `%LOCALAPPDATA%\DicingSplicing\cache`. Settings shows both and can change them;
+  **Clear** there deletes the frames, which are made again when a video needs them.
+- A project made by an older version, `project.json` in its projects folder, opens as it is:
+  choose its `project.json` in **Open a project…**, or drop its folder on the window. The downloads
+  and frames of that projects folder stay there and are used from there.
 - Settings: `%APPDATA%\DicingSplicing\settings.json`.
 - Error reports: `%APPDATA%\DicingSplicing\logs`. If the editor closes on an error, it says so on the
   next start; please attach the report to an issue.

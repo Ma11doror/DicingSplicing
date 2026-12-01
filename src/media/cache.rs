@@ -416,7 +416,74 @@ fn read_index(path: &Path) -> Result<Vec<(u64, u32)>> {
         .collect())
 }
 
-/// Until projects live in a workspace, caches go to the user's local app data.
+/// The name of the folder the frames of `source` are prepared in, if the file is there.
+pub fn folder_of(source: &Path) -> Option<String> {
+    cache_key(source).ok()
+}
+
+/// Whether a folder named `name` holds prepared frames: `file-` and 16 hexadecimal digits.
+pub fn is_cache_folder_name(name: &str) -> bool {
+    name.strip_prefix("file-").is_some_and(|hash| hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The folders of prepared frames in `root`: the ones named so that have their description in
+/// them. Nothing else in `root` is one, whatever it is called.
+pub fn cache_folders(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_cache_folder_name))
+        .map(|entry| entry.path())
+        .filter(|dir| dir.join(META_FILE).is_file())
+        .collect()
+}
+
+/// How much the prepared frames in `root` take, in bytes.
+pub fn frames_size(root: &Path) -> u64 {
+    cache_folders(root).iter().map(|dir| folder_size(dir)).sum()
+}
+
+fn folder_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => folder_size(&entry.path()),
+            _ => entry.metadata().map_or(0, |meta| meta.len()),
+        })
+        .sum()
+}
+
+/// What clearing the prepared frames did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Cleared {
+    /// Bytes no longer taken.
+    pub freed: u64,
+    /// Folders that were in use and stay: the open project's, or ones another program had open.
+    pub kept: usize,
+}
+
+/// Deletes the prepared frames in `root`, all but the folders named in `keep`, which the open project
+/// uses. Nothing else in `root` is touched: only folders of prepared frames are.
+pub fn clear_frames(root: &Path, keep: &[String]) -> Cleared {
+    let mut cleared = Cleared::default();
+    for dir in cache_folders(root) {
+        if dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| keep.iter().any(|kept| kept == name)) {
+            cleared.kept += 1;
+            continue;
+        }
+        let size = folder_size(&dir);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => cleared.freed += size,
+            Err(_) => {
+                cleared.freed += size.saturating_sub(folder_size(&dir));
+                cleared.kept += 1;
+            }
+        }
+    }
+    cleared
+}
+
 /// Cache folder name for a local file; it changes when the file is replaced or modified.
 fn cache_key(source: &Path) -> Result<String> {
     let path = fs::canonicalize(source).with_context(|| format!("can't open {}", source.display()))?;
@@ -560,6 +627,40 @@ mod tests {
         assert!(reader.next(&mut out).unwrap());
         assert_eq!(out, b);
         assert!(!reader.next(&mut out).unwrap());
+    }
+
+    #[test]
+    fn clearing_deletes_prepared_frames_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("dicing_splicing_clear_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let frames = |name: &str, with_meta: bool| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(FRAMES_FILE), vec![0u8; 1000]).unwrap();
+            if with_meta {
+                fs::write(dir.join(META_FILE), "{}").unwrap();
+            }
+            dir
+        };
+        let old = frames("file-0123456789abcdef", true);
+        let open = frames("file-fedcba9876543210", true);
+        // A folder chosen by mistake, say a whole drive, has other things in it: they stay.
+        let lookalike = frames("file-0123456789abcdeg", true);
+        let without_meta = frames("file-1111111111111111", false);
+        let photos = frames("Photos", true);
+        fs::write(root.join("file-2222222222222222"), "a file, not a folder").unwrap();
+
+        assert_eq!(cache_folders(&root).len(), 2);
+        assert_eq!(frames_size(&root), 2 * 1002);
+        let cleared = clear_frames(&root, &["file-fedcba9876543210".to_owned()]);
+        assert_eq!(cleared, Cleared { freed: 1002, kept: 1 });
+        assert!(!old.exists());
+        for kept in [&open, &lookalike, &without_meta, &photos] {
+            assert!(kept.join(FRAMES_FILE).is_file(), "{}", kept.display());
+        }
+        assert!(root.join("file-2222222222222222").is_file());
+        assert!(is_cache_folder_name("file-00000000000000ff") && !is_cache_folder_name("file-0") && !is_cache_folder_name("cache"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

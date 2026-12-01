@@ -41,6 +41,10 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[("V or Esc", "Select: pick, move and trim clips"), ("B", "Blade: a click cuts a clip, with Shift every clip there")],
     ),
     (
+        "Project",
+        &[("Ctrl+S", "Save now. The project saves itself anyway, half a second after each change")],
+    ),
+    (
         "Mouse on the timeline",
         &[
             ("Click on the ruler", "Take the playhead there"),

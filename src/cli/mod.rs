@@ -10,7 +10,7 @@ mod store;
 use crate::core::edit::Clip;
 use crate::core::lock;
 use crate::core::preset::PresetId;
-use crate::core::project::{file_label, Project};
+use crate::core::project::{self, file_label, Project};
 use crate::core::settings::{self, Settings};
 use crate::media::probe::{self, MediaInfo};
 use crate::media::timecode::format;
@@ -38,7 +38,7 @@ pub fn run(args: Vec<String>) -> i32 {
         print!("{}", help(rest.first().map(String::as_str)));
         return 0;
     }
-    match execute(command, rest, &read_file) {
+    match execute(command, rest, &read_file, &undo_folder()) {
         Ok(answer) => {
             println!("{}", answer.text);
             if answer.ok {
@@ -65,32 +65,56 @@ fn read_file(path: &Path) -> Result<MediaInfo> {
     probe::probe(path).with_context(|| format!("can't read {}", path.display()))
 }
 
-/// Runs `command` with `args`, reading files with `read`.
-fn execute(command: &str, args: &[String], read: &dyn Fn(&Path) -> Result<MediaInfo>) -> Result<Answer> {
+/// Where ds-tool keeps what `undo` brings back: `%LOCALAPPDATA%\DicingSplicing\ds-tool`.
+fn undo_folder() -> PathBuf {
+    settings::local_folder().join("ds-tool")
+}
+
+/// Whether `path` is a project's file, `.dspr`, and not a folder.
+fn is_project_file(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(project::EXTENSION))
+}
+
+/// The file a new project goes into: `place` itself when it is a `.dspr` file, otherwise
+/// `<place>/<NAME>.dspr`, NAME being `name` or the folder's name.
+fn new_file(place: &Path, name: Option<&str>) -> PathBuf {
+    if is_project_file(place) {
+        return place.to_owned();
+    }
+    project::file_named(place, &name.map_or_else(|| file_label(place), str::to_owned))
+}
+
+/// Runs `command` with `args`, reading files with `read`, and keeping what `undo` brings back in
+/// the folder `undo`.
+fn execute(command: &str, args: &[String], read: &dyn Fn(&Path) -> Result<MediaInfo>, undo: &Path) -> Result<Answer> {
     let line = std::iter::once(command.to_owned()).chain(args.iter().map(|arg| quoted(arg))).collect::<Vec<_>>().join(" ");
     match command {
         "new" => {
             let args = Args::parse(args, &["name", "frame"], &[])?;
-            let [folder] = args.words(["<folder>"])?;
-            let dir = absolute(folder);
-            let name = args.option("name").map_or_else(|| file_label(&dir), str::to_owned);
+            let [place] = args.words(["<project>"])?;
+            let place = absolute(place);
+            if is_project_file(&place) && args.option("name").is_some() {
+                return Err(wrong("--name goes with a folder: the name of a project's file is the project's name"));
+            }
+            let file = new_file(&place, args.option("name"));
             let frame = args.option("frame").map(pieces::frame_named).transpose()?.unwrap_or(PresetId::Landscape);
-            let project = pieces::new_project(&name, frame);
-            store::create(&dir, &project)?;
-            answer(&args, format!("Made the project {name} in {}. Append puts clips in it.", dir.display()), &project)
+            let project = pieces::new_project(&Project::name_in(&file), frame);
+            store::create(&file, &project, undo)?;
+            answer(&args, format!("Made the project {}: {}. Append puts clips in it.", project.name, file.display()), &project, &file)
         }
         "build" => {
             let args = Args::parse(args, &[], &[])?;
-            let [folder, list] = args.words(["<folder>", "<list.json>"])?;
-            let (dir, list) = (absolute(folder), absolute(list));
+            let [place, list] = args.words(["<project>", "<list.json>"])?;
+            let (place, list) = (absolute(place), absolute(list));
             let text = std::fs::read_to_string(&list).with_context(|| format!("can't read {}", list.display()))?;
             let wanted: List = serde_json::from_str(&text).with_context(|| format!("{} is not a list of pieces", list.display()))?;
             if wanted.pieces.is_empty() {
                 bail!("{} has no pieces", list.display());
             }
-            let name = wanted.name.unwrap_or_else(|| file_label(&dir));
+            // The list's name names the file in a folder; a file has its name already.
+            let file = new_file(&place, wanted.name.as_deref());
             let frame = wanted.frame.as_deref().map(pieces::frame_named).transpose()?.unwrap_or(PresetId::Landscape);
-            let mut project = pieces::new_project(&name, frame);
+            let mut project = pieces::new_project(&Project::name_in(&file), frame);
             let base = list.parent().map_or_else(PathBuf::new, Path::to_owned);
             for (i, item) in wanted.pieces.iter().enumerate() {
                 let mut put = || -> Result<()> {
@@ -101,9 +125,9 @@ fn execute(command: &str, args: &[String], read: &dyn Fn(&Path) -> Result<MediaI
                 };
                 put().with_context(|| format!("piece {}", i + 1))?;
             }
-            store::create(&dir, &project)?;
+            store::create(&file, &project, undo)?;
             let count = project.sequence.clips().count();
-            answer(&args, format!("Made the project {name} in {} from {}: {}.", dir.display(), list.display(), pieces::clips(count)), &project)
+            answer(&args, format!("Made the project {}: {}, from {}: {}.", project.name, file.display(), list.display(), pieces::clips(count)), &project, &file)
         }
         "append" | "insert" => {
             let allowed: &[&str] = if command == "append" { &["from", "to", "name"] } else { &["before", "from", "to", "name"] };
@@ -115,7 +139,8 @@ fn execute(command: &str, args: &[String], read: &dyn Fn(&Path) -> Result<MediaI
             };
             let piece = Piece { file: absolute(file), from: args.time("from")?, to: args.time("to")?, name: args.option("name").map(str::to_owned), fit: args.flag("fit") };
             let info = read_piece_file(&piece.file, read)?;
-            let (done, project) = store::change(&store::folder_of(project), &line, |project| {
+            let file = store::file_of(project)?;
+            let (done, project) = store::change(&file, &line, undo, |project| {
                 let number = pieces::put(project, &piece, &info, before)?;
                 let clips = video_clips(project);
                 let clip = &clips[number - 1];
@@ -123,29 +148,31 @@ fn execute(command: &str, args: &[String], read: &dyn Fn(&Path) -> Result<MediaI
                 let bars = if clip.transform.bars && clip.transform.zoom < 1.0 - pieces::ROUNDING { ", all of its picture with black bars" } else { "" };
                 Ok(format!("Put clip {number}, {}: {} from {} to {}, {} long{bars}{moved}.", clip.name, file_label(&piece.file), format(clip.source_in), format(clip.source_out), format(clip.span().len())))
             })?;
-            answer(&args, done, &project)
+            answer(&args, done, &project, &file)
         }
         "delete" => {
             let args = Args::parse(args, &[], &[])?;
             let [project, number] = args.words(["<project>", "N"])?;
             let number = args::parse_number(number)?;
-            let (done, project) = store::change(&store::folder_of(project), &line, |project| {
+            let file = store::file_of(project)?;
+            let (done, project) = store::change(&file, &line, undo, |project| {
                 let clip = pieces::delete(project, number)?;
                 let moved = moved_note(video_clips(project).len() + 1 - number, -clip.span().len());
                 Ok(format!("Deleted clip {number}, {}{moved}.", clip.name))
             })?;
-            answer(&args, done, &project)
+            answer(&args, done, &project, &file)
         }
         "move" => {
             let args = Args::parse(args, &["to"], &[])?;
             let [project, number] = args.words(["<project>", "N"])?;
             let number = args::parse_number(number)?;
             let to = args.number("to")?.ok_or_else(|| wrong("it needs --to M: the place to move the clip to"))?;
-            let (done, project) = store::change(&store::folder_of(project), &line, |project| {
+            let file = store::file_of(project)?;
+            let (done, project) = store::change(&file, &line, undo, |project| {
                 let clip = pieces::reorder(project, number, to)?;
                 Ok(format!("Moved clip {number}, {}, to place {to}.", clip.name))
             })?;
-            answer(&args, done, &project)
+            answer(&args, done, &project, &file)
         }
         "trim" => {
             let args = Args::parse(args, &["from", "to"], &[])?;
@@ -155,47 +182,51 @@ fn execute(command: &str, args: &[String], read: &dyn Fn(&Path) -> Result<MediaI
             if from.is_none() && to.is_none() {
                 return Err(wrong("it needs --from, --to or both: where in its file the clip is to start and end"));
             }
-            let (done, project) = store::change(&store::folder_of(project), &line, |project| {
+            let file = store::file_of(project)?;
+            let (done, project) = store::change(&file, &line, undo, |project| {
                 let (before, after) = pieces::retime(project, number, from, to)?;
                 let moved = moved_note(video_clips(project).len() - number, after.span().len() - before.span().len());
                 Ok(format!("Clip {number}, {}, plays from {} to {} now, {} long{moved}.", after.name, format(after.source_in), format(after.source_out), format(after.span().len())))
             })?;
-            answer(&args, done, &project)
+            answer(&args, done, &project, &file)
         }
         "blade" => {
             let args = Args::parse(args, &["at"], &[])?;
             let [project, number] = args.words(["<project>", "N"])?;
             let number = args::parse_number(number)?;
             let at = args.time("at")?.ok_or_else(|| wrong("it needs --at TIME: where in its recording to cut the clip"))?;
-            let (done, project) = store::change(&store::folder_of(project), &line, |project| {
+            let file = store::file_of(project)?;
+            let (done, project) = store::change(&file, &line, undo, |project| {
                 let clip = pieces::blade(project, number, at)?;
                 let (next, from, to, at) = (number + 1, format(clip.source_in), format(clip.source_out), format(at));
                 Ok(format!("Cut clip {number}, {}, at {at} of its recording: clip {number} plays it from {from} to {at}, clip {next} from {at} to {to}.", clip.name))
             })?;
-            answer(&args, done, &project)
+            answer(&args, done, &project, &file)
         }
         "undo" => {
             let args = Args::parse(args, &[], &[])?;
             let [project] = args.words(["<project>"])?;
-            let (done, project) = store::undo(&store::folder_of(project))?;
-            answer(&args, done, &project)
+            let file = store::file_of(project)?;
+            let (done, project) = store::undo(&file, undo)?;
+            answer(&args, done, &project, &file)
         }
         "show" => {
             let args = Args::parse(args, &[], &[])?;
             let [project] = args.words(["<project>"])?;
-            let dir = store::folder_of(project);
-            let project = store::load(&dir)?;
-            let note = if lock::held(&dir) { "The editor has the project open: what it shows may be newer than what is saved." } else { "" };
-            answer(&args, note.to_owned(), &project)
+            let file = store::file_of(project)?;
+            let project = store::load(&file)?;
+            let note = if lock::held(&file) { " The editor has the project open: what it shows may be newer than what is saved." } else { "" };
+            answer(&args, format!("The project's file is {}.{note}", file.display()), &project, &file)
         }
         "check" => {
             let args = Args::parse(args, &[], &[])?;
             let [project] = args.words(["<project>"])?;
-            let project = store::load(&store::folder_of(project))?;
+            let file = store::file_of(project)?;
+            let project = store::load(&file)?;
             let problems = report::problems(&project, read);
             let summary = report::summary(&project);
             let text = if args.json {
-                serde_json::to_string_pretty(&serde_json::json!({"problems": problems, "project": summary.json()}))?
+                serde_json::to_string_pretty(&serde_json::json!({"problems": problems, "file": file, "project": summary.json()}))?
             } else if problems.is_empty() {
                 format!("No problems.\n\n{}", summary.text())
             } else {
@@ -221,11 +252,12 @@ fn moved_note(after: usize, delta: f64) -> String {
     format!("; the {} after it moved {way} by {}", if after == 1 { "clip" } else { "clips" }, format(delta.abs()))
 }
 
-/// The answer of a command that did `done` to `project`, or only looked at it with nothing done.
-fn answer(args: &Args, done: String, project: &Project) -> Result<Answer> {
+/// The answer of a command that did `done` to `project`, in `file`, or only looked at it with
+/// nothing done.
+fn answer(args: &Args, done: String, project: &Project, file: &Path) -> Result<Answer> {
     let summary = report::summary(project);
     let text = if args.json {
-        let mut answer = serde_json::json!({"project": summary.json()});
+        let mut answer = serde_json::json!({"file": file, "project": summary.json()});
         if !done.is_empty() {
             answer["done"] = done.into();
         }
@@ -302,8 +334,8 @@ impl Time {
 /// How a command is written.
 fn usage(command: &str) -> Option<&'static str> {
     Some(match command {
-        "new" => "ds-tool new <folder> [--name NAME] [--frame FRAME]",
-        "build" => "ds-tool build <folder> <list.json>",
+        "new" => "ds-tool new <project> [--name NAME] [--frame FRAME]",
+        "build" => "ds-tool build <project> <list.json>",
         "append" => "ds-tool append <project> <file> [--from TIME] [--to TIME] [--name NAME] [--fit]",
         "insert" => "ds-tool insert <project> <file> --before N [--from TIME] [--to TIME] [--name NAME] [--fit]",
         "delete" => "ds-tool delete <project> N",
@@ -340,8 +372,9 @@ pieces of recordings out on Video 1, one after another, keeping the editor's rul
 
   {}
 
-<project> is a project's folder, or its project.json. N and M are clip numbers, as show lists
-them, 1 for the first. TIME is seconds (75.5), minutes and seconds (1:15.5), or hours too (1:02:03).
+<project> is a project's file, NAME.dspr, or a folder with one project in it. N and M are clip
+numbers, as show lists them, 1 for the first. TIME is seconds (75.5), minutes and seconds (1:15.5),
+or hours too (1:02:03).
 --json after any command answers in JSON. ds-tool help <command> tells more about one.
 
 While the editor has a project open, ds-tool does not change it: the editor saves what it shows by
@@ -354,13 +387,15 @@ itself, and would write over the change. Close the project in the editor first.
         );
     };
     let about = match command {
-        "new" => "Makes a project with nothing in it yet, in <folder>, which it makes if it is not there.
---name is the project's name; without it, the folder's. --frame is the frame the video is made
-for: Landscape (16:9, the default), Vertical (9:16), Square, Tablet (16:10), Photo (3:2),
-Classic (4:3), Post (4:5), Cinema (21:9) or TelegramCircle. The export settings are the editor's
-preset for that frame, or its YouTube preset.",
-        "build" => "Makes a project in <folder> from a list, at once: the same as new and an append for each piece,
-and when one piece can't go in, nothing is made. The list is JSON:
+        "new" => "Makes a project with nothing in it yet. <project> is its file, NAME.dspr, or a folder, made if it
+is not there, for NAME.dspr in it: NAME is --name, or the folder's name. The name of the file is the
+project's name. --frame is the frame the video is made for: Landscape (16:9, the default),
+Vertical (9:16), Square, Tablet (16:10), Photo (3:2), Classic (4:3), Post (4:5), Cinema (21:9)
+or TelegramCircle. The export settings are the editor's preset for that frame, or its YouTube
+preset.",
+        "build" => "Makes a project from a list, at once: the same as new and an append for each piece, and when
+one piece can't go in, nothing is made. <project> is as for new, the list's name naming the file
+in a folder. The list is JSON:
 
   {
     \"name\": \"Lesson 3\",
@@ -390,9 +425,9 @@ got longer or shorter.",
 what is before the cut, and a new clip N+1 right after it plays the rest, with the same name,
 framing and sound. Nothing moves. To take a part out of the middle of a recording, cut at both of
 its ends and delete the clip between: blade N --at 1:00, blade N+1 --at 1:30, delete N+1.",
-        "show" => "Tells what the project has: its frame, the clips of Video 1 in order, with where each starts on
-the timeline, how long it is and what part of which file it plays, the other tracks, the export
-range, and what may not be meant, such as a gap between clips.",
+        "show" => "Tells what the project has: its file, its frame, the clips of Video 1 in order, with where each
+starts on the timeline, how long it is and what part of which file it plays, the other tracks, the
+export range, and what may not be meant, such as a gap between clips.",
         "check" => "Looks at the files too: whether every recording is there and can be read, and whether the clips
 play only what the recordings have. Says what is wrong; it answers 1 when something is.",
         "undo" => "Takes back the last change ds-tool made to the project, if nothing has changed the project
@@ -408,10 +443,12 @@ mod tests {
     use crate::cli::pieces::tests::video;
     use std::fs;
 
-    /// Runs a command as from the command line, on files that `video` says are 60 s long.
+    /// Runs a command as from the command line, on files that `video` says are 60 s long. What
+    /// `undo` brings back is kept in a temporary folder.
     fn ds(command: &str, args: &[&str]) -> Result<Answer> {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        execute(command, &args, &|_| Ok(video(60.0)))
+        let undo = std::env::temp_dir().join(format!("dicing_splicing_cli_undo_{}", std::process::id()));
+        execute(command, &args, &|_| Ok(video(60.0)), &undo)
     }
 
     #[test]
@@ -425,7 +462,7 @@ mod tests {
         let lesson = dir.join("lesson");
         let (lesson, file) = (lesson.to_str().unwrap(), |name: &str| dir.join(name).to_string_lossy().into_owned());
         let made = ds("new", &[lesson, "--name", "Lesson 3"]).unwrap().text;
-        assert!(made.starts_with("Made the project Lesson 3 in "));
+        assert!(made.starts_with(&format!("Made the project Lesson 3: {}. ", dir.join("lesson").join("Lesson 3.dspr").display())), "{made}");
         assert!(made.ends_with("Lesson 3: frame Landscape (16:9), Video 1 has no clips, 00:00.00 long.\nExport range: 00:00.00 to 00:00.00."));
         ds("append", &[lesson, &file("intro.mp4"), "--to", "0:12.5", "--name", "Intro"]).unwrap();
         ds("append", &[lesson, &file("result.mp4"), "--from", "30"]).unwrap();
@@ -447,6 +484,17 @@ mod tests {
         assert!(undone.starts_with(&format!("Took back `delete {lesson} 1`.")), "{undone}");
         let checked = ds("check", &[lesson]).unwrap();
         assert!(checked.ok && checked.text.starts_with("No problems."));
+        let file = dir.join("lesson").join("Lesson 3.dspr");
+        let shown = ds("show", &[file.to_str().unwrap()]).unwrap().text;
+        assert!(shown.starts_with(&format!("The project's file is {}.\n\nLesson 3: frame", file.display())), "{shown}");
+        let json: serde_json::Value = serde_json::from_str(&ds("show", &[lesson, "--json"]).unwrap().text).unwrap();
+        assert_eq!(json["file"], file.to_string_lossy().as_ref());
+        // A file of its own: a name of its own, and no --name with it.
+        let other = dir.join("other.dspr");
+        let made = ds("new", &[other.to_str().unwrap(), "--frame", "Vertical"]).unwrap().text;
+        assert!(made.starts_with("Made the project other: "), "{made}");
+        assert_eq!(ds("new", &[dir.join("third.dspr").to_str().unwrap(), "--name", "x"]).err().unwrap().to_string(), "--name goes with a folder: the name of a project's file is the project's name");
+        assert!(ds("new", &[lesson, "--name", "Lesson 3"]).err().unwrap().to_string().ends_with("is there already"));
         let _ = fs::remove_dir_all(&dir);
     }
 

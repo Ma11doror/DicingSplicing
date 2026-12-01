@@ -1,4 +1,4 @@
-//! A project: what is edited, saved in a folder of its own.
+//! A project: what is edited, saved in a file of its own, `<name>.dspr`, wherever the user put it.
 
 use crate::core::edit::{Clip, Sequence, SourceId, TrackId};
 use crate::core::files;
@@ -9,15 +9,75 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const PROJECT_FILE: &str = "project.json";
+/// A project's file is `<name>.dspr`.
+pub const EXTENSION: &str = "dspr";
+/// The file of a project made before projects were files of their own: `project.json` in a folder
+/// of the project's own. Such a project stays where it is and keeps its name inside the file.
+pub const OLD_FILE: &str = "project.json";
+/// Where the results go by default: a folder next to the project's file.
 pub const RENDERS_FOLDER: &str = "renders";
 /// 2: several tracks, each with an id of its own. 3: effects on clips. 4: curves of fades. 5: colour.
 /// 6: audio tracks, detached sound and chained clips. 7: the speed of a clip. 8: images, clips that
 /// hold one picture. 9: frames held inside a clip, the Freeze effect. 10: parts of a clip in slow
 /// motion, the SlowMotion effect. 11: pictures anywhere on the frame, their anchor. 12: a clip's
-/// opacity and blend mode. An editor that knows less can't open such a file, and so can't lose what
-/// it does not know by saving it.
-pub const VERSION: u32 = 12;
+/// opacity and blend mode. 13: a project is a file of its own and is called what the file is, so
+/// only the `project.json` of an older project has its name inside. An editor that knows less can't
+/// open such a file, and so can't lose what it does not know by saving it.
+pub const VERSION: u32 = 13;
+
+/// Whether `path` is the `project.json` of a project made before projects were files of their own.
+pub fn is_old_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(OLD_FILE))
+}
+
+/// Whether `path` names a project's file: `<name>.dspr`, or an older project's `project.json`.
+pub fn is_project_file(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION)) || is_old_file(path)
+}
+
+/// `name` as the file of a project in `folder`: `<folder>/<name>.dspr`, with what a file's name
+/// can't have left out.
+pub fn file_named(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{}.{EXTENSION}", files::safe_name(name)))
+}
+
+/// What the project in `file` is called: its file's name. An older project's `project.json` has the
+/// name inside, `inside`; without one, the project is called what its folder is.
+fn name_of(file: &Path, inside: &str) -> String {
+    let stem = |path: &Path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned());
+    if !is_old_file(file) {
+        return stem(file).unwrap_or_else(|| "project".to_owned());
+    }
+    if !inside.trim().is_empty() {
+        return inside.to_owned();
+    }
+    file.parent().and_then(|folder| folder.file_name()).map_or_else(|| "project".to_owned(), |name| name.to_string_lossy().into_owned())
+}
+
+/// The projects in `folder`: its `.dspr` files and an older project's `project.json`, by name.
+pub fn files_in(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(folder) else { return Vec::new() };
+    let mut found: Vec<PathBuf> = entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_file() && is_project_file(path)).collect();
+    found.sort();
+    found
+}
+
+/// The project's file that `path` stands for: the file itself, or the one project in the folder
+/// `path`.
+pub fn file_for(path: &Path) -> Result<PathBuf> {
+    if !path.is_dir() {
+        return Ok(path.to_owned());
+    }
+    let mut found = files_in(path);
+    match found.len() {
+        0 => bail!("there is no project in {}: no .{EXTENSION} file, and no {OLD_FILE}", path.display()),
+        1 => Ok(found.remove(0)),
+        _ => {
+            let names: Vec<String> = found.iter().map(|file| file_label(file)).collect();
+            bail!("there are several projects in {}: {}. Name the file of the one meant", path.display(), names.join(", "))
+        }
+    }
+}
 
 /// A video the project uses. It is not copied: the project remembers where it is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,6 +170,9 @@ pub struct SourcesSort {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub version: u32,
+    /// What the project is called: the name of its file. Only an older project's `project.json`
+    /// keeps it inside.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     pub sources: Vec<Source>,
     pub sequence: Sequence,
@@ -129,11 +192,12 @@ impl Project {
         }
     }
 
-    /// Reads the project in `dir`. A file that can't be read stays exactly as it is.
-    pub fn load(dir: &Path) -> Result<Self> {
-        let path = dir.join(PROJECT_FILE);
-        let bytes = fs::read(&path).with_context(|| format!("can't read {}", path.display()))?;
-        Self::parse(&bytes).with_context(|| format!("can't open {}", path.display()))
+    /// Reads the project in `file`. A file that can't be read stays exactly as it is.
+    pub fn load(file: &Path) -> Result<Self> {
+        let bytes = fs::read(file).with_context(|| format!("can't read {}", file.display()))?;
+        let mut project = Self::parse(&bytes).with_context(|| format!("can't open {}", file.display()))?;
+        project.name = name_of(file, &project.name);
+        Ok(project)
     }
 
     fn parse(bytes: &[u8]) -> Result<Self> {
@@ -156,22 +220,30 @@ impl Project {
         Ok(project)
     }
 
-    /// Writes the project into `dir`. What is written is read back first, so that a value JSON
-    /// can't hold never replaces a good file with one that won't open.
-    pub fn save(&self, dir: &Path) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(self)?;
+    /// Writes the project into `file`. What is written is read back first, so that a value JSON
+    /// can't hold never replaces a good file with one that won't open. The name goes into the file
+    /// only when it is an older project's `project.json`: otherwise the file's name is the name.
+    pub fn save(&self, file: &Path) -> Result<()> {
+        let mut written = self.clone();
+        written.version = VERSION;
+        if !is_old_file(file) {
+            written.name.clear();
+        }
+        let bytes = serde_json::to_vec_pretty(&written)?;
         Self::parse(&bytes).context("the project can't be saved")?;
-        files::write_atomic(&dir.join(PROJECT_FILE), &bytes)
+        files::write_atomic(file, &bytes)
     }
 
-    /// The name of the project in `dir`, without reading the rest.
-    pub fn name_in(dir: &Path) -> Option<String> {
+    /// What the project in `file` is called, without reading the rest when the file's name says it.
+    pub fn name_in(file: &Path) -> String {
         #[derive(Deserialize)]
         struct Named {
+            #[serde(default)]
             name: String,
         }
-        let bytes = fs::read(dir.join(PROJECT_FILE)).ok()?;
-        serde_json::from_slice::<Named>(&bytes).ok().map(|named| named.name)
+        let inside = || fs::read(file).ok().and_then(|bytes| serde_json::from_slice::<Named>(&bytes).ok()).map(|named| named.name);
+        let inside = if is_old_file(file) { inside().unwrap_or_default() } else { String::new() };
+        name_of(file, &inside)
     }
 }
 
@@ -181,15 +253,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
-}
-
-/// The folder of a project in `projects_dir` that was made from this video.
-pub fn find_by_video(projects_dir: &Path, video: &Path) -> Option<PathBuf> {
-    let folders = fs::read_dir(projects_dir).ok()?;
-    folders
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|dir| Project::load(dir).is_ok_and(|project| project.sources.iter().any(|source| same_file(&source.path, video))))
 }
 
 #[cfg(test)]
@@ -244,21 +307,87 @@ mod tests {
     #[test]
     fn everything_comes_back() {
         let dir = temp_dir("roundtrip");
+        let file = dir.join("clip.dspr");
         let project = edited();
-        project.save(&dir).unwrap();
-        assert_eq!(Project::load(&dir).unwrap(), project);
-        assert_eq!(Project::name_in(&dir).as_deref(), Some("clip"));
+        project.save(&file).unwrap();
+        assert_eq!(Project::load(&file).unwrap(), project);
+        assert_eq!(Project::name_in(&file), "clip");
+        // The name is the file's: it is not written inside.
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(value.get("name"), None);
+        assert_eq!(value["version"], VERSION);
         // Only the project file: the temporary one is gone.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
+    fn a_project_is_called_what_its_file_is() {
+        let dir = temp_dir("named");
+        let file = dir.join("Lesson 3. Installing.dspr");
+        edited().save(&file).unwrap();
+        assert_eq!(Project::load(&file).unwrap().name, "Lesson 3. Installing");
+        // Renamed in the file manager: the project has the new name.
+        let renamed = dir.join("The final cut.dspr");
+        fs::rename(&file, &renamed).unwrap();
+        assert_eq!(Project::load(&renamed).unwrap().name, "The final cut");
+        assert_eq!(Project::name_in(&renamed), "The final cut");
+        // The temporary file of a write is named after the whole name of the file: another one, named
+        // as if `.dspr` were left out, is not touched.
+        let near = dir.join("The final cut.tmp");
+        fs::write(&near, "someone else's").unwrap();
+        edited().save(&renamed).unwrap();
+        assert_eq!(fs::read_to_string(&near).unwrap(), "someone else's");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_project_keeps_its_name_inside() {
+        let dir = temp_dir("older");
+        let folder = dir.join("projects").join("clip 2");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(OLD_FILE);
+        let mut project = edited();
+        project.name = "Clip: the second".into();
+        project.save(&file).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(value["name"], "Clip: the second");
+        assert_eq!(Project::load(&file).unwrap().name, "Clip: the second");
+        assert_eq!(Project::name_in(&file), "Clip: the second");
+        // Without a name inside, it is called what its folder is.
+        let mut value = value;
+        value.as_object_mut().unwrap().remove("name");
+        fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(Project::load(&file).unwrap().name, "clip 2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_stands_for_the_one_project_in_it() {
+        let dir = temp_dir("folder");
+        assert!(file_for(&dir).unwrap_err().to_string().starts_with("there is no project in"));
+        fs::write(dir.join("notes.txt"), "").unwrap();
+        fs::write(dir.join("list.json"), "{}").unwrap();
+        assert!(file_for(&dir).is_err(), "neither is a project");
+        edited().save(&dir.join(OLD_FILE)).unwrap();
+        assert_eq!(file_for(&dir).unwrap(), dir.join(OLD_FILE));
+        edited().save(&dir.join("Lesson.dspr")).unwrap();
+        let error = file_for(&dir).unwrap_err().to_string();
+        assert!(error.starts_with("there are several projects in") && error.contains("Lesson.dspr, project.json"), "{error}");
+        assert_eq!(file_for(&dir.join("Lesson.dspr")).unwrap(), dir.join("Lesson.dspr"));
+        assert_eq!(files_in(&dir), [dir.join("Lesson.dspr"), dir.join(OLD_FILE)]);
+        assert!(is_project_file(Path::new("a.DSPR")) && is_project_file(Path::new("x/Project.json")) && !is_project_file(Path::new("list.json")));
+        assert_eq!(file_named(&dir, "Clip: one?"), dir.join("Clip one.dspr"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_damaged_file_is_reported_and_not_touched() {
         let dir = temp_dir("damaged");
-        let path = dir.join(PROJECT_FILE);
+        let path = dir.join("broken.dspr");
         fs::write(&path, "{ \"version\": 1, \"name\": ").unwrap();
-        let error = format!("{:#}", Project::load(&dir).unwrap_err());
+        let error = format!("{:#}", Project::load(&path).unwrap_err());
         assert!(error.contains("damaged"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "{ \"version\": 1, \"name\": ");
         let _ = fs::remove_dir_all(&dir);
@@ -303,8 +432,9 @@ mod tests {
     #[test]
     fn a_newer_format_is_refused_with_a_reason() {
         let dir = temp_dir("newer");
-        fs::write(dir.join(PROJECT_FILE), format!("{{\"version\": {}, \"something_new\": true}}", VERSION + 1)).unwrap();
-        let error = format!("{:#}", Project::load(&dir).unwrap_err());
+        let file = dir.join("new.dspr");
+        fs::write(&file, format!("{{\"version\": {}, \"something_new\": true}}", VERSION + 1)).unwrap();
+        let error = format!("{:#}", Project::load(&file).unwrap_err());
         assert!(error.contains("newer version"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -312,13 +442,14 @@ mod tests {
     #[test]
     fn a_value_json_cant_hold_does_not_replace_a_good_file() {
         let dir = temp_dir("nan");
+        let file = dir.join("clip.dspr");
         let good = edited();
-        good.save(&dir).unwrap();
+        good.save(&file).unwrap();
 
         let mut broken = good.clone();
         broken.sequence.export.end = f64::NAN;
-        assert!(broken.save(&dir).is_err());
-        assert_eq!(Project::load(&dir).unwrap(), good);
+        assert!(broken.save(&file).is_err());
+        assert_eq!(Project::load(&file).unwrap(), good);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -335,30 +466,5 @@ mod tests {
         assert_eq!(project.view, ViewState::default());
         let clip = project.sequence.clip(ClipId { track: 0, index: 0 });
         assert_eq!((clip.volume, clip.muted, clip.source), (1.0, false, 0));
-    }
-
-    #[test]
-    fn finds_the_project_of_a_video() {
-        let dir = temp_dir("find");
-        let video = dir.join("video.mp4");
-        fs::write(&video, "video").unwrap();
-        let other = dir.join("other.mp4");
-        fs::write(&other, "other").unwrap();
-
-        let projects = dir.join("projects");
-        let a = projects.join("a");
-        fs::create_dir_all(&a).unwrap();
-        Project::new("a".into(), other.clone(), Clip::new("a".into(), 1.0)).save(&a).unwrap();
-        let b = projects.join("b");
-        fs::create_dir_all(&b).unwrap();
-        Project::new("b".into(), video.clone(), Clip::new("b".into(), 1.0)).save(&b).unwrap();
-        // Something that is not a project doesn't get in the way.
-        fs::create_dir_all(projects.join("c")).unwrap();
-
-        assert_eq!(find_by_video(&projects, &video), Some(b));
-        assert_eq!(find_by_video(&projects, &other), Some(a));
-        assert_eq!(find_by_video(&projects, &dir.join("new.mp4")), None);
-        assert_eq!(find_by_video(&dir.join("no_such_folder"), &video), None);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

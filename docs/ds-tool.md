@@ -16,8 +16,8 @@ in the editor's Settings, then the editor's own folder, then the PATH.
 ## Commands
 
 ```
-ds-tool new <folder> [--name NAME] [--frame FRAME]
-ds-tool build <folder> <list.json>
+ds-tool new <project> [--name NAME] [--frame FRAME]
+ds-tool build <project> <list.json>
 ds-tool append <project> <file> [--from TIME] [--to TIME] [--name NAME] [--fit]
 ds-tool insert <project> <file> --before N [--from TIME] [--to TIME] [--name NAME] [--fit]
 ds-tool delete <project> N
@@ -29,7 +29,9 @@ ds-tool check <project>
 ds-tool undo <project>
 ```
 
-- `<project>` is a project's folder, or its `project.json`.
+- `<project>` is a project's file, `NAME.dspr`, or a folder with one project in it. A project an
+  older version of the editor made, `project.json` in a folder of its own, is read and changed
+  where it is.
 - `N` and `M` are clip numbers, as `show` lists them, 1 for the first.
 - `TIME` is seconds (`75.5`), minutes and seconds (`1:15.5`), or hours too (`1:02:03`).
 - `--json` after any command makes the answer JSON.
@@ -37,12 +39,14 @@ ds-tool undo <project>
 
 What they do:
 
-- **new** makes a project with nothing in it yet, in a folder it makes if it is not there. `--frame` is
-  the frame the video is made for: `Landscape` (16:9, the default), `Vertical` (9:16), `Square`,
+- **new** makes a project with nothing in it yet. `<project>` is its file, or a folder, made if it
+  is not there, for `NAME.dspr` in it: NAME is `--name`, or the folder's name. A project is called
+  what its file is. `--frame` is the frame the video is made for: `Landscape` (16:9, the default), `Vertical` (9:16), `Square`,
   `Tablet` (16:10), `Photo` (3:2), `Classic` (4:3), `Post` (4:5), `Cinema` (21:9) or
   `TelegramCircle`. The export settings are the editor's preset for that frame, or its YouTube preset.
 - **build** makes a project from a list at once, as `new` and an `append` for each piece. When one
-  piece can't go in, nothing is made.
+  piece can't go in, nothing is made. `<project>` is as for `new`; in a folder, the list's `name`
+  names the file.
 - **append** puts a piece at the end, right after the last clip. Without `--from` it starts where the
   recording starts, without `--to` it ends where the recording ends. `--name` is what the clip is
   called on the timeline; without it, the file's name. The recording's sound comes with it. `--fit`
@@ -74,7 +78,8 @@ ds-tool append D:/tutorials/lesson-03 D:/rec/03_result.mp4 --from 3.5 --name "Th
 ds-tool check D:/tutorials/lesson-03
 ```
 
-Each change answers with what it did and the project as it is now:
+The project is `D:/tutorials/lesson-03/Lesson 3. Installing.dspr`, and the folder, which has only
+it, stands for it. Each change answers with what it did and the project as it is now:
 
 ```
 Put clip 2, Installing: 02_install.mp4 from 00:12.00 to 04:05.00, 03:53.00 long.
@@ -118,8 +123,8 @@ the command line, or numbers of seconds; `"fit": true` is `--fit`.
 
 ## What it answers
 
-- The text: what was done, then the project. With `--json`, the same as an object: `done`, and
-  `project` with `name`, `frame`, `ratio`, `clips` (each with `number`, `name`, `start`, `length`,
+- The text: what was done, then the project. With `--json`, the same as an object: `done`, `file`,
+  the project's file, and `project` with `name`, `frame`, `ratio`, `clips` (each with `number`, `name`, `start`, `length`,
   `file`, `from` and `to`, in seconds, `speed`, `slow_motion`, `holds`, `still`, `image`, and
   `bars`, true for a picture shown whole with black bars, `anchor`, the point of the frame that
   a picture the editor made smaller than it keeps to, such as `top right`, or null, `opacity`, how
@@ -153,10 +158,11 @@ the command line, or numbers of seconds; `"fit": true` is `--fit`.
   delete, move, trim and blade refuse it rather than part them.
 - While the editor has the project open, ds-tool changes nothing: the editor saves what it shows by
   itself, and would write over the change. Close the project in the editor first (Projects, at the
-  top left). `show` and `check` work anyway. The editor holds `editor.lock` in the project's folder
-  while the project is open.
+  top left). `show` and `check` work anyway. While the project is open, the editor keeps a hidden
+  `NAME.dspr.lock` next to its file, and holds the file itself: it can be read, not changed.
 - `undo` takes back only the last change, and only if nothing has changed the project since, the
-  editor included.
+  editor included. What it brings back is kept in `%LOCALAPPDATA%\DicingSplicing\ds-tool`, not
+  next to the project.
 - A recording of other proportions than the frame has its edges cut, as any new clip in the editor,
   unless it is put in with `--fit`. `show` marks a clip shown whole: "with black bars". In the editor,
   Fit shows any clip whole and Bars makes the rest of the frame black: both are buttons of Transform in

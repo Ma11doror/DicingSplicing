@@ -1,9 +1,10 @@
 //! What plugins show: a window that brings in a video, a menu that sends a finished file somewhere.
 
 use crate::core::plugins::{FieldKind, Fetched, Form, Plugin, PluginRun, PublishTarget, RunStatus};
+use crate::core::files::safe_name;
 use crate::core::settings::Settings;
-use crate::core::workspace::Workspace;
 use crate::media::Notify;
+use crate::ui::short_path;
 use egui::{Align2, Color32, CursorIcon, Key, NumExt, RichText, Sense, Shape, Stroke, TextStyle};
 use std::collections::BTreeMap;
 use std::fs;
@@ -54,13 +55,18 @@ impl SourceWindow {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context, workspace: &Workspace, settings: &Settings) {
+    /// Where what the plugin brings in goes: not a cache, a project's video may be there.
+    fn folder(plugin: &Plugin, settings: &Settings) -> PathBuf {
+        settings.downloads_folder().join(safe_name(&plugin.id))
+    }
+
+    fn start(&mut self, ctx: &egui::Context, settings: &Settings) {
         let Some(plugin) = &self.plugin else { return };
         let input = self.input.trim();
         if input.is_empty() {
             return;
         }
-        let out = workspace.plugin_dir(&plugin.id);
+        let out = Self::folder(plugin, settings);
         if let Err(error) = fs::create_dir_all(&out) {
             self.problem = Some(format!("Can't create {}: {error}", out.display()));
             return;
@@ -70,7 +76,7 @@ impl SourceWindow {
     }
 
     /// Returns what the plugin brought in, once it has.
-    pub fn show(&mut self, ctx: &egui::Context, workspace: Option<&Workspace>, settings: &Settings) -> Option<Fetched> {
+    pub fn show(&mut self, ctx: &egui::Context, settings: &Settings) -> Option<Fetched> {
         let plugin = self.plugin.clone()?;
 
         let status = self.run.as_ref().map(PluginRun::status);
@@ -119,6 +125,10 @@ impl SourceWindow {
             if !plugin.hint.is_empty() {
                 ui.label(RichText::new(&plugin.hint).weak().small());
             }
+            let folder = Self::folder(&plugin, settings);
+            let shown = short_path(&folder.display().to_string());
+            ui.label(RichText::new(format!("It goes to {shown}")).weak().small()).on_hover_text(format!("{}
+Settings can change the folder for downloaded videos", folder.display()));
             if let Some(problem) = &self.problem {
                 ui.add_space(4.0);
                 ui.colored_label(ERROR, problem);
@@ -127,9 +137,7 @@ impl SourceWindow {
             start |= ui.add_enabled(!self.input.trim().is_empty(), egui::Button::new(RichText::new("Start").strong())).clicked();
         });
         if start {
-            if let Some(workspace) = workspace {
-                self.start(ctx, workspace, settings);
-            }
+            self.start(ctx, settings);
         }
         if !open {
             // Dropping the run asks the plugin to stop.
@@ -141,7 +149,6 @@ impl SourceWindow {
 
 /// What a plugin needs to send a file of this project.
 pub struct PublishEnv<'a> {
-    pub workspace: &'a Workspace,
     pub settings: &'a Settings,
     pub name: &'a str,
     pub meta: &'a BTreeMap<String, String>,
@@ -252,7 +259,7 @@ impl PublishSection {
         self.needs_form = false;
         self.version = Some(version);
         self.cancelled = false;
-        let data = env.workspace.plugin_data_dir(&self.plugin.id);
+        let data = env.settings.plugin_data_folder().join(safe_name(&self.plugin.id));
         self.problem = fs::create_dir_all(&data).err().map(|error| format!("Can't create {}: {error}", data.display()));
         self.target = Some(PublishTarget { file, data, name: env.name.to_owned(), meta: env.meta.clone() });
         self.prepare(ctx, env.settings);
