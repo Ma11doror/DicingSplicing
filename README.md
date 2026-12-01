@@ -248,6 +248,10 @@ choice. Keep the file to yourself: the token gives full control of the bot. It i
   editor has **Show in folder** and **Save as…**. While a project is open, its file can't be
   renamed or moved: close the project first. Exports go to a `renders` folder next to the project's
   file, unless you choose another file for them.
+- A double click on a `.dspr` file opens it in the editor: the editor tells Windows so itself when
+  it starts, for your account, with no administrator rights. **Settings**, **Project files**, says
+  what opens them; if another program or another copy of the editor took them over, **Associate**
+  gives them back to this one.
 - Videos downloaded by link: `Videos\DicingSplicing`, a folder for each plugin. Frames prepared
   for playback: `%LOCALAPPDATA%\DicingSplicing\cache`. Settings shows both and can change them;
   **Clear** there deletes the frames, which are made again when a video needs them.

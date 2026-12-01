@@ -1,5 +1,6 @@
 //! The settings window.
 
+use crate::core::association::{self, State};
 use crate::core::crash;
 use crate::core::plugins::{OptionKind, Plugin};
 use crate::core::settings::Settings;
@@ -34,6 +35,9 @@ pub struct SettingsWindow {
     /// What the last Clear did.
     cleared: Option<String>,
     problem: Option<String>,
+    /// How project files open on a double click, as Windows said when the window opened.
+    association: Option<State>,
+    association_problem: Option<String>,
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -79,6 +83,8 @@ impl SettingsWindow {
         self.frames = None;
         self.cleared = None;
         self.problem = None;
+        self.association = None;
+        self.association_problem = None;
     }
 
     pub fn is_open(&self) -> bool {
@@ -176,6 +182,31 @@ impl SettingsWindow {
         ui.separator();
     }
 
+    /// Whether project files open in this editor on a double click, and the button that makes them
+    /// when they don't.
+    fn project_files(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Project files");
+        let state = self.association.get_or_insert_with(association::current).clone();
+        let (text, can_fix) = association::describe(&state);
+        let mut fix = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(text);
+            if can_fix {
+                fix = ui.button("Associate").on_hover_text("Make .dspr files open in this copy of DicingSplicing on a double click").clicked();
+            }
+        });
+        if fix {
+            let associated = std::env::current_exe().and_then(|exe| association::associate(&exe));
+            self.association_problem = associated.err().map(|error| format!("Can't associate them: {error}"));
+            self.association = None;
+        }
+        if let Some(problem) = &self.association_problem {
+            ui.colored_label(PROBLEM, problem);
+        }
+        ui.label(RichText::new("What a double click on a project's file opens. The editor tells Windows by itself, unless another program or copy of it opens them.").weak().small());
+        ui.separator();
+    }
+
     /// `in_use` are the videos of the open project.
     pub fn show(&mut self, ctx: &egui::Context, settings: &mut Settings, plugins: &[Plugin], in_use: &[PathBuf]) {
         if !self.open {
@@ -186,6 +217,7 @@ impl SettingsWindow {
         let mut open = self.open;
         egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             self.folders(ui, settings, in_use);
+            self.project_files(ui);
 
             ui.heading("Programs");
             ui.label(RichText::new("Leave a line empty if the program is on the PATH.").weak().small());

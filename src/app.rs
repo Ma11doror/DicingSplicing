@@ -1,5 +1,6 @@
 //! The window: settings, opening projects and hosting the editor.
 
+use crate::core::association;
 use crate::core::crash;
 use crate::core::edit::Clip;
 use crate::core::lock;
@@ -125,6 +126,10 @@ impl EditorApp {
         settings.apply_programs();
         let mut errors: Vec<String> = problem.into_iter().collect();
         errors.extend([tools::FFMPEG, tools::FFPROBE].into_iter().filter_map(|tool| tools::check(tool).err()).map(|e| format!("{e:#}")));
+
+        // A double click on a project's file opens it in the editor: Windows is told so, unless it
+        // knows already, or the files open in another copy of the editor or another program.
+        thread::spawn(association::on_start);
 
         // In the background: a plugin is a program that has to be run to find out what it is.
         let (found, finding_plugins) = mpsc::channel();

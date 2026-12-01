@@ -1,3 +1,4 @@
+pub mod association;
 pub mod crash;
 pub mod edit;
 pub mod export;
