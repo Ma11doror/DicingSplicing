@@ -5,6 +5,9 @@
 //! the editor that is not there any more; Settings writes it again when asked. A file the user chose
 //! a program for in Open with is left to that choice: Windows keeps it apart, and no program can
 //! change it.
+//!
+//! The icon of project files is the program's own, and the file manager keeps the icons it has seen:
+//! when the program has changed since it was told (a new build, a new version), it is told again.
 
 use crate::core::project::EXTENSION;
 use std::path::{Path, PathBuf};
@@ -43,6 +46,14 @@ pub struct Found {
     pub kind_name: Option<String>,
     /// The command that opens files of this editor's type.
     pub command: Option<String>,
+    /// When the program the file manager was last told about had been written: see `program_time`.
+    pub program_time: Option<String>,
+}
+
+/// When the program in `exe` was written, as a mark of which one the file manager was told about.
+pub fn program_time(exe: &Path) -> Option<String> {
+    let written = std::fs::metadata(exe).ok()?.modified().ok()?;
+    Some(written.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_string())
 }
 
 /// The command that opens a project in the copy of the editor in `exe`.
@@ -92,10 +103,16 @@ pub fn state(found: &Found, exe: &Path) -> State {
     }
 }
 
-/// Whether the editor writes it when it starts: when nothing is written, or what is written leads
-/// nowhere. Another copy, another program and the user's choice stay.
-pub fn writes_on_start(state: &State) -> bool {
-    matches!(state, State::Missing | State::Gone(_))
+/// Whether the editor writes it when it starts, the copy in `exe`: when nothing is written, or what
+/// is written leads nowhere; and when it is this copy's, but the program has changed since the file
+/// manager was told, which would go on showing the old icon. Another copy, another program and the
+/// user's choice stay.
+pub fn writes_on_start(state: &State, found: &Found, exe: &Path) -> bool {
+    match state {
+        State::Missing | State::Gone(_) => true,
+        State::Here => found.program_time != program_time(exe),
+        _ => false,
+    }
 }
 
 /// What Settings says about it, and whether Associate can change it.
@@ -122,10 +139,11 @@ pub fn current() -> State {
 }
 
 /// When the editor starts: writes it if nothing is written, or what is written leads to a copy that
-/// is gone.
+/// is gone, or this copy has changed since.
 pub fn on_start() {
     let Ok(exe) = std::env::current_exe() else { return };
-    if writes_on_start(&state(&find(), &exe)) {
+    let found = find();
+    if writes_on_start(&state(&found, &exe), &found, &exe) {
         let _ = associate(&exe);
     }
 }
@@ -159,7 +177,7 @@ pub fn associate(exe: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 mod registry {
-    use super::{command_for, program_in, Found, DESCRIPTION, PROG_ID};
+    use super::{command_for, program_in, program_time, Found, DESCRIPTION, PROG_ID};
     use crate::core::project::EXTENSION;
     use std::io;
     use std::path::Path;
@@ -247,8 +265,13 @@ mod registry {
             kind_name: kind.as_deref().map(name_of),
             kind,
             command: command_of(PROG_ID),
+            program_time: read(classes_root, &join(classes, PROG_ID), Some(PROGRAM_TIME)),
         }
     }
+
+    /// The value of the editor's type that says when the program the file manager was told about had
+    /// been written.
+    const PROGRAM_TIME: &str = "ProgramTime";
 
     /// Writes under `classes` (a path under `root`) that `.dspr` files are of this editor's type,
     /// which the copy in `exe` opens.
@@ -257,6 +280,7 @@ mod registry {
         write(root, &join(classes, &extension), None, PROG_ID)?;
         write(root, &join(classes, &format!(r"{extension}\OpenWithProgids")), Some(PROG_ID), "")?;
         write(root, &join(classes, PROG_ID), None, DESCRIPTION)?;
+        write(root, &join(classes, PROG_ID), Some(PROGRAM_TIME), &program_time(exe).unwrap_or_default())?;
         write(root, &join(classes, &format!(r"{PROG_ID}\DefaultIcon")), None, &format!("\"{}\",0", exe.display()))?;
         write(root, &join(classes, &format!(r"{PROG_ID}\shell\open\command")), None, &command_for(exe))
     }
@@ -306,6 +330,10 @@ mod registry {
             assert_eq!(found.kind_name.as_deref(), Some(DESCRIPTION));
             assert_eq!(found.command, Some(command_for(&exe)));
             assert_eq!(state(&found, &exe), State::Here);
+            // Told about this very program: nothing to write when it starts.
+            assert_eq!(found.program_time, program_time(&exe));
+            assert!(found.program_time.is_some());
+            assert!(!super::super::writes_on_start(&State::Here, &found, &exe));
             assert_eq!(read(hive.root, r"Classes\.dspr\OpenWithProgids", Some(PROG_ID)).as_deref(), Some(""));
             assert_eq!(read(hive.root, r"Classes\DicingSplicing.Project\DefaultIcon", None), Some(format!("\"{}\",0", exe.display())));
             // A path of other letters comes back as it was.
@@ -368,11 +396,17 @@ mod tests {
             (Found { chosen: Some("Some.File".into()), chosen_name: Some("Some program".into()), ..ours(&this) }, State::Chosen("Some program".into()), false),
             (Found { chosen: Some(PROG_ID.into()), ..ours(&this) }, State::Here, false),
         ];
-        for (found, expected, written) in cases {
+        for (mut found, expected, written) in cases {
+            // Told about this copy as it is now.
+            found.program_time = program_time(&this);
             let got = state(&found, &this);
             assert_eq!(got, expected, "{found:?}");
-            assert_eq!(writes_on_start(&got), written, "{got:?}");
+            assert_eq!(writes_on_start(&got, &found, &this), written, "{got:?}");
         }
+        // This copy has changed since the file manager was told, or it was never told: told again.
+        let stale = Found { program_time: Some("1".into()), ..ours(&this) };
+        assert!(writes_on_start(&State::Here, &stale, &this));
+        assert!(writes_on_start(&State::Here, &ours(&this), &this));
 
         // Settings: the button only where it can help.
         assert_eq!(describe(&State::Here), (".dspr files open in DicingSplicing.".to_owned(), false));

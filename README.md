@@ -276,6 +276,9 @@ cargo run
 - `cargo build` builds the editor and both plugins into `target\debug`. Plugins are found next to
   the editor, so after changing one, use `cargo build`: `cargo run` rebuilds only the editor.
 - `cargo test --workspace` runs the tests. Some of them run FFmpeg, and are skipped without it.
+- The icon is made from the emblem, `assets/emblem.svg`: `python scripts/make_icon.py` (it needs
+  numpy) writes `assets/icon.ico`, `assets/icon.res`, which the build puts into
+  `dicing_splicing.exe`, and `assets/icon-64.png`, the window's.
 - `scripts\package.cmd` builds a release and gathers everything it needs to run into
   `dist\DicingSplicing-<version>\`, with a zip next to it: the editor, its plugins, FFmpeg, yt-dlp
   and the licenses.

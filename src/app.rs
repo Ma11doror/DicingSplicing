@@ -34,6 +34,12 @@ pub fn title() -> String {
     format!("DicingSplicing {}", crash::VERSION)
 }
 
+/// The editor's icon, for its window and the taskbar. The file manager shows the one inside the
+/// program, made from the same emblem.
+fn window_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-64.png")).unwrap_or_default()
+}
+
 /// Runs the editor until its window is closed.
 pub fn run() -> eframe::Result<()> {
     // Before anything can go wrong: without a console, the report is all that is left of it.
@@ -41,6 +47,7 @@ pub fn run() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title())
+            .with_icon(window_icon())
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true),
@@ -504,5 +511,18 @@ impl eframe::App for EditorApp {
             editor.flush();
         }
         self.save_settings();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_window_has_the_editors_icon() {
+        let icon = super::window_icon();
+        assert_eq!((icon.width, icon.height), (64, 64));
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        // The tile is opaque in its middle, and the corners are clear.
+        assert_eq!(icon.rgba[(32 * 64 + 32) * 4 + 3], 255);
+        assert_eq!(icon.rgba[3], 0);
     }
 }
