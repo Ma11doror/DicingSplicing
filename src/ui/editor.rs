@@ -8,18 +8,18 @@
 //! frame, and the main clip's whole picture with its handles: there pictures are picked, moved,
 //! resized and turned.
 
-use crate::core::edit::{speed_text, Blend, Clip, ClipId, ClipKey, Color, Copied, Curve, Edge, Effect, Run, Sequence, SourceId, Span, Speed, TrackId, TrackKind, FREEZE_LENGTH, SLOW_MOTION_FACTOR, SLOW_MOTION_SECONDS};
+use crate::core::edit::{speed_text, Blend, Clip, ClipId, ClipKey, Color, Copied, Curve, Edge, Effect, Run, Sequence, Shape, SourceId, Span, Speed, TrackId, TrackKind, DEFAULT_FADE, FREEZE_LENGTH, SLOW_MOTION_FACTOR, SLOW_MOTION_SECONDS};
 use crate::core::selection::Selection;
 use crate::core::history::History;
 use crate::core::lock::{self, EditorLock};
 use crate::core::plugins::Plugin;
-use crate::core::project::{self, Project, Source, ViewState, RENDERS_FOLDER};
+use crate::core::project::{self, PreviewQuality, Project, Source, ViewState, RENDERS_FOLDER};
 use crate::core::settings::Settings;
 use crate::core::tools;
 use crate::media::audio::{PlayRange, Segment, Sound};
 use crate::media::cache::Pcm;
 use crate::core::preset::Output;
-use crate::media::geometry::{self, Anchor, Outline, Transform};
+use crate::media::geometry::{self, Anchor, Crop, Outline, Transform, MIN_KEPT};
 use crate::media::library::{Library, SourceState};
 use crate::media::player::Player;
 use crate::media::render;
@@ -28,13 +28,14 @@ use crate::media::{timecode, Notify, SourceFiles};
 use crate::ui::export::{ExportEnv, ExportPanel};
 use crate::ui::flash;
 use crate::ui::framing::Framing;
-use crate::ui::picture::{frame_at, Picture};
+use crate::ui::output::{self, Bounds, OutputPreview};
+use crate::ui::picture::{frame_at, Picture, Prepared};
 use crate::ui::timeline::track_name;
-use crate::ui::{ask_project_file, curve_choice, grip_dots, paint_curve, pick_media, pick_media_files};
+use crate::ui::{ask_project_file, curve_choice, grip_dots, paint_curve, pick_media, pick_media_files, reset_arrow};
 use crate::ui::plugins::PublishEnv;
 use crate::ui::sources::{self, SourceAction, SourceRow, SourcesPanel};
 use crate::ui::timeline::{Has, Section, SourceSound, Timeline, TimelineEnv, Tool};
-use crate::ui::viewer::{self, Canvas, Layer, Scene};
+use crate::ui::viewer::{self, Canvas, Layer, OutputView, Scene};
 use egui::{Color32, Key, Modifiers, RichText};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -136,6 +137,10 @@ pub struct Editor {
     /// How tall the timeline is, once its border has been dragged.
     timeline_height: Option<f32>,
     canvas: Canvas,
+    /// How sharp the preview is.
+    preview_quality: PreviewQuality,
+    /// What the preview shows at Output: the result's frames as the export draws them.
+    output: OutputPreview,
     /// The result's frame rate: the grid of the timeline. Updated every frame.
     fps: f64,
     /// The files that can be rendered from, as of this frame.
@@ -222,6 +227,8 @@ impl Editor {
             timeline: Timeline::new(view.timeline_scale, &view.expanded_tracks),
             timeline_height: view.timeline_height,
             canvas: Canvas::default(),
+            preview_quality: view.preview_quality,
+            output: OutputPreview::new(notify.clone()),
             fps: 30.0,
             files: SourceFiles::new(),
             show_sources: false,
@@ -269,6 +276,7 @@ impl Editor {
                 sources_view: self.sources_panel.view,
                 sources_sort: self.sources_panel.sort,
                 sources_size: self.sources_panel.size,
+                preview_quality: self.preview_quality,
             },
         }
     }
@@ -363,13 +371,20 @@ impl Editor {
     }
 
     pub fn ui(&mut self, ctx: &egui::Context, plugins: &[Plugin], settings: &Settings) {
+        self.library.want_high(self.high_wanted());
         self.take_in_media();
         self.files = self.library.files();
         self.fps = render::output_fps(&self.sequence, &self.files);
-        if self.playing {
+        let now = ctx.input(|i| i.time);
+        if self.playing && self.preview_quality == PreviewQuality::Output {
+            self.output_step(ctx, now);
+        } else if self.playing {
             let (t, still_playing) = self.player.poll();
             self.position = t;
             self.playing = still_playing;
+        }
+        if !self.playing && self.preview_quality == PreviewQuality::Output && self.sequence.clips().next().is_some() {
+            self.output.still(ctx, &self.sequence, &self.files, self.shown_time(), now);
         }
         self.apart.poll(ctx);
         for picture in self.layers.values_mut() {
@@ -388,7 +403,6 @@ impl Editor {
             self.anchor_picked();
         }
         let busy = ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input();
-        let now = ctx.input(|i| i.time);
         if self.history.track(&self.sequence, now, busy) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -399,7 +413,56 @@ impl Editor {
             self.player.set_range(self.play_range(self.play_mode));
             ctx.request_repaint();
         }
-        self.request_frames();
+        // While Output plays its own frames, the pictures are not shown: not decoded either.
+        if !(self.playing && self.output.shows_its_frames()) {
+            self.request_frames();
+        }
+    }
+
+    /// A step of playback at Output: its frames set the pace, and the sound follows them.
+    fn output_step(&mut self, ctx: &egui::Context, now: f64) {
+        let sound = self.output.sound_runs().then(|| self.player.poll());
+        let bounds = self.play_bounds();
+        let step = self.output.step(ctx, &self.sequence, &self.files, bounds, sound, now);
+        self.position = step.position;
+        match step.sound {
+            output::Sound::Start => self.player.play(self.position, self.play_range(self.play_mode)),
+            output::Sound::Stop => self.player.pause(),
+            output::Sound::Keep => {}
+        }
+        if step.ended {
+            self.player.pause();
+            self.playing = false;
+            self.output.stop(self.position);
+        }
+    }
+
+    /// What playback goes through, for Output to draw.
+    fn play_bounds(&self) -> Bounds {
+        match self.play_mode {
+            PlayMode::Timeline => {
+                let span = self.play_span();
+                Bounds { start: span.start, end: span.end, looping: false }
+            }
+            PlayMode::Export => Bounds { start: self.sequence.export.start, end: self.sequence.export.end, looping: self.loop_export },
+        }
+    }
+
+    /// Switches how sharp the preview is. Playback goes on: at Output the sound waits for its
+    /// frames, and away from it the sound comes back if it was off.
+    fn set_preview_quality(&mut self, quality: PreviewQuality) {
+        let (was, will) = (self.preview_quality == PreviewQuality::Output, quality == PreviewQuality::Output);
+        self.preview_quality = quality;
+        if was && !will {
+            let sound_ran = self.output.sound_runs();
+            self.output.clear();
+            if self.playing && !sound_ran {
+                self.player.play(self.position, self.play_range(self.play_mode));
+            }
+        } else if will && !was && self.playing {
+            self.player.pause();
+            self.output.play(&self.sequence, &self.files, self.position, self.play_bounds());
+        }
     }
 
     /// What the background work on the sources has found. A file that turned out to have another
@@ -443,27 +506,52 @@ impl Editor {
     /// selected clip when it is not one of them.
     fn request_frames(&mut self) {
         let t = self.shown_time();
-        let stack = self.sequence.stack_at(t, &sizes(&self.library));
+        let stack = self.sequence.stack_at(t, &shapes(&self.library));
         for &id in &stack {
             let clip = self.sequence.clip(id);
             let track = self.sequence.tracks[id.track].id;
-            let Some(cache) = self.library.cache(clip.source) else { continue };
+            let Some(prepared) = prepared(&self.library, self.preview_quality, clip.source) else { continue };
             let notify = &self.notify;
             let picture = self.layers.entry(track).or_insert_with(|| Picture::new("output frame", notify.clone()));
             picture.set_color(clip.graded());
-            picture.want(clip.source, clip.picture_time(t), cache);
+            picture.want(clip.source, clip.picture_time(t), prepared);
         }
         if let Some((id, _)) = self.apart_clip(&stack) {
             let clip = self.sequence.clip(id);
-            if let Some(cache) = self.library.cache(clip.source) {
+            if let Some(prepared) = prepared(&self.library, self.preview_quality, clip.source) {
                 self.apart.set_color(clip.graded());
-                self.apart.want(clip.source, clip.picture_time(t), cache);
+                self.apart.want(clip.source, clip.picture_time(t), prepared);
             }
         }
         // A track that is gone takes its pictures along.
         let tracks: BTreeSet<TrackId> = self.sequence.tracks.iter().map(|track| track.id).collect();
         self.layers.retain(|id, _| tracks.contains(id));
         self.drawn.retain(|id, _| tracks.contains(id));
+    }
+
+    /// The sources whose high frames the preview asks for past Low, the most wanted first: those
+    /// seen at the playhead, then the others on the timeline from its start, then the one chosen in
+    /// Sources while it is open.
+    fn high_wanted(&self) -> Vec<SourceId> {
+        if self.preview_quality == PreviewQuality::Low {
+            return Vec::new();
+        }
+        let stack = self.sequence.stack_at(self.shown_time(), &shapes(&self.library));
+        let mut ids: Vec<SourceId> = stack.iter().map(|&id| self.sequence.clip(id).source).collect();
+        let mut rest: Vec<(f64, SourceId)> = self
+            .sequence
+            .clips()
+            .filter(|(id, _)| self.sequence.tracks[id.track].kind == TrackKind::Video)
+            .map(|(_, clip)| (clip.start, clip.source))
+            .collect();
+        rest.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ids.extend(rest.into_iter().map(|(_, source)| source));
+        if self.sources_panel.open {
+            ids.extend(self.sources_panel.chosen());
+        }
+        let mut seen = BTreeSet::new();
+        ids.retain(|id| seen.insert(*id));
+        ids
     }
 
     /// The selected clip when it is a picture at the playhead that is not seen there, and why: its
@@ -502,7 +590,7 @@ impl Editor {
             return;
         }
         let kept = except.map(|id| (id, self.sequence.clip(id).transform));
-        self.sequence.keep_anchors(before.outline(), &sizes(&self.library));
+        self.sequence.keep_anchors(before.outline(), &shapes(&self.library));
         if let Some((id, transform)) = kept {
             self.sequence.clip_mut(id).transform = transform;
         }
@@ -529,7 +617,7 @@ impl Editor {
 
     /// The picture size of a source, once its file has been read; none for sound only.
     fn size_of(&self, source: SourceId) -> Option<[f64; 2]> {
-        sizes(&self.library)(source)
+        shapes(&self.library)(source).map(|shape| shape.size)
     }
 
     /// Has the sound of every clip heard at another speed made for playing, or kept: of the whole
@@ -610,7 +698,13 @@ impl Editor {
 
     fn start(&mut self, mode: PlayMode) {
         self.play_mode = mode;
-        self.player.play(self.position, self.play_range(mode));
+        if self.preview_quality == PreviewQuality::Output {
+            // The sound waits for Output's frames.
+            self.player.pause();
+            self.output.play(&self.sequence, &self.files, self.position, self.play_bounds());
+        } else {
+            self.player.play(self.position, self.play_range(mode));
+        }
         self.playing = true;
         // The player plays the timeline now, not the viewer in Sources.
         self.sources_panel.viewer.playing = false;
@@ -619,6 +713,9 @@ impl Editor {
     /// Stops the player: the timeline, or the viewer in Sources, whichever plays.
     fn pause(&mut self) {
         self.player.pause();
+        if self.playing {
+            self.output.stop(self.position);
+        }
         self.playing = false;
         self.sources_panel.viewer.playing = false;
     }
@@ -1083,6 +1180,7 @@ impl Editor {
                 info: self.library.info(source.id),
                 uses: self.sequence.uses(source.id),
                 cache: self.library.cache(source.id),
+                high: self.library.high(source.id).filter(|_| self.preview_quality != PreviewQuality::Low),
                 sound: self.library.sound_graph(source.id),
                 parts: self.sequence.used_parts(source.id),
             })
@@ -1097,6 +1195,15 @@ impl Editor {
             let text = format!("Preparing frames {:.0}%{more}", progress * 100.0);
             ui.add(egui::ProgressBar::new(progress).desired_width(260.0).text(text));
             ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else if let Some((count, progress)) = self.library.preparing_high() {
+            let more = if count > 1 { format!(", {} more waiting", count - 1) } else { String::new() };
+            let text = format!("Preparing high quality frames {:.0}%{more}", progress * 100.0);
+            let hint = "For Preview Quality High: larger frames of the videos on the timeline. Until a frame is ready, the preview shows the low one";
+            ui.add(egui::ProgressBar::new(progress).desired_width(300.0).text(text)).on_hover_text(hint);
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        if let Some(error) = self.library.high_failed() {
+            ui.colored_label(ERROR, "High quality frames failed").on_hover_text(error);
         }
         if let Some(error) = &self.save_error {
             ui.colored_label(ERROR, error);
@@ -1399,7 +1506,7 @@ impl Editor {
                 SideTab::Export => {
                     // What the plugins are told about the result: the video it is mostly made of.
                     let no_meta = BTreeMap::new();
-                    let main = self.sequence.main_source(&sizes(&self.library));
+                    let main = self.sequence.main_source(&shapes(&self.library));
                     let meta = self.sources.iter().find(|source| Some(source.id) == main).map_or(&no_meta, |source| &source.meta);
                     let publish = PublishEnv { settings, name: &self.name, meta };
                     let env = ExportEnv { files: &self.files, shown: &shown, position: self.position, plugins, publish };
@@ -1429,7 +1536,7 @@ impl Editor {
     /// frames are still being prepared, when the old picture would stand for another clip.
     fn preview_layers(&mut self) -> Vec<(Layer, Option<ClipId>)> {
         let t = self.shown_time();
-        let stack = self.sequence.stack_at(t, &sizes(&self.library));
+        let stack = self.sequence.stack_at(t, &shapes(&self.library));
         let mut layers = Vec::new();
         for &id in &stack {
             let clip = self.sequence.clip(id);
@@ -1625,7 +1732,8 @@ impl Editor {
             let clip = self.sequence.clip_mut(id);
             let sound_section = flash::frame(ui, sound_flash, false).show(ui, |ui| {
                 ui.heading("Sound");
-                ui.horizontal(|ui| {
+                let right = ui.max_rect().right();
+                let row = ui.horizontal(|ui| {
                     let mut percent = clip.volume * 100.0;
                     ui.label("Volume");
                     if ui.add(egui::Slider::new(&mut percent, 0.0..=200.0).fixed_decimals(0).suffix(" %")).changed() {
@@ -1635,6 +1743,9 @@ impl Editor {
                         clip.muted = !clip.muted;
                     }
                 });
+                if reset_arrow(ui, row.response.rect, right, "volume", clip.volume != 1.0, "100 %") {
+                    clip.volume = 1.0;
+                }
             });
             if self.scroll_to == Some(Section::Sound) {
                 sound_section.response.scroll_to_me(Some(egui::Align::Center));
@@ -1687,9 +1798,14 @@ impl Editor {
             return;
         };
         egui::Grid::new("source").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            let alpha = if info.transparent() { " with alpha" } else { "" };
+            let alpha_hint = "Parts of it can be transparent: the clips under this one show there";
             if info.image {
                 ui.label("Size");
-                ui.label(format!("{}×{}", info.width, info.height));
+                let size = ui.label(format!("{}×{}{alpha}", info.width, info.height));
+                if info.transparent() {
+                    size.on_hover_text(alpha_hint);
+                }
                 ui.end_row();
                 ui.label("Picture");
                 ui.label("an image: no length, no sound");
@@ -1698,7 +1814,10 @@ impl Editor {
             }
             if info.has_video() {
                 ui.label("Size");
-                ui.label(format!("{}×{}", info.width, info.height));
+                let size = ui.label(format!("{}×{}{alpha}", info.width, info.height));
+                if info.transparent() {
+                    size.on_hover_text(alpha_hint);
+                }
                 ui.end_row();
                 ui.label("Frame rate");
                 match self.library.cache(source).map(|cache| cache.format.fps).filter(|preview| *preview != info.fps) {
@@ -1754,8 +1873,21 @@ impl Editor {
             let [px_w, px_h] = self.sequence.settings.pixels(output);
             let caption = format!("{} · {} · {px_w}×{px_h}", output.preset().name, output.ratio().label());
             let pixels = [f64::from(px_w), f64::from(px_h)];
-            let scene = Scene { layers: &layers, selected, frames: &frames, pixels, playing: self.playing, caption: &caption, empty: empty.as_deref() };
+            let scene = Scene {
+                layers: &layers,
+                selected,
+                frames: &frames,
+                pixels,
+                playing: self.playing,
+                caption: &caption,
+                empty: empty.as_deref(),
+                quality: self.preview_quality,
+                output: if self.preview_quality == PreviewQuality::Output { self.output.view(&self.sequence, &self.files, self.peek.unwrap_or(self.position)) } else { OutputView::default() },
+            };
             let change = self.canvas.show(ui, &scene);
+            if let Some(quality) = change.quality {
+                self.set_preview_quality(quality);
+            }
             if change.began && self.playing {
                 self.pause();
             }
@@ -1806,25 +1938,38 @@ impl Editor {
 
 
 
-/// The size of each source's picture, once its file has been read; none for sound only, which has
+/// The frames of a source the preview shows: the low ones, and the high ones past Low.
+fn prepared(library: &Library, quality: PreviewQuality, source: SourceId) -> Option<Prepared<'_>> {
+    let low = library.cache(source)?;
+    Some(Prepared { low, high: library.high(source).filter(|_| quality != PreviewQuality::Low) })
+}
+
+/// The shape of each source's picture, once its file has been read; none for sound only, which has
 /// no picture to place.
-fn sizes(library: &Library) -> impl Fn(SourceId) -> Option<[f64; 2]> + '_ {
-    |source| library.info(source).filter(|info| info.has_video()).map(|info| [info.width as f64, info.height as f64])
+fn shapes(library: &Library) -> impl Fn(SourceId) -> Option<Shape> + '_ {
+    |source| library.info(source).and_then(Shape::of)
 }
 
 /// The picture's place on the result, in the result's pixels, its anchor, scale, size and angle,
 /// and quick ways to set them: for a picture `w`×`h` on a frame of `outline`, `pixels` large.
 /// How much of a clip's picture shows over what is under it, and how it mixes with that.
 fn opacity_editor(ui: &mut egui::Ui, clip: &mut Clip) {
+    let right = ui.max_rect().right();
     egui::Grid::new("opacity").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        ui.label("Opacity");
+        let row = ui.label("Opacity");
         let mut percent = clip.own_opacity() * 100.0;
         let slider = egui::Slider::new(&mut percent, 0.0..=100.0).fixed_decimals(0).suffix(" %");
         if ui.add(slider).on_hover_text("How much of the picture shows over what is under it: less, and the tracks under it show through").changed() {
             clip.opacity = percent / 100.0;
         }
+        if reset_arrow(ui, row.rect, right, "opacity", clip.own_opacity() < 1.0, "100 %") {
+            clip.opacity = 1.0;
+        }
         ui.end_row();
-        ui.label("Blend mode");
+        let row = ui.label("Blend mode");
+        if reset_arrow(ui, row.rect, right, "blend mode", !clip.blend.is_normal(), "Normal") {
+            clip.blend = Blend::Normal;
+        }
         // Tall enough for all of them with the lines between their groups.
         let chosen = egui::ComboBox::from_id_salt("blend mode").selected_text(clip.blend.name()).width(150.0).height(400.0).show_ui(ui, |ui| {
             for (i, mode) in Blend::ALL.into_iter().enumerate() {
@@ -1859,17 +2004,34 @@ fn blend_hint(mode: Blend) -> &'static str {
     }
 }
 
+/// What an arrow of the Transform puts back as it is at the start.
+#[derive(Clone, Copy)]
+enum Back {
+    /// The picture's middle across, or down, on the frame's.
+    Middle(usize),
+    /// As large as it is when it fills the frame.
+    Size,
+    Angle,
+    Anchor,
+}
+
 fn transform_editor(ui: &mut egui::Ui, t: &mut Transform, [w, h]: [f64; 2], outline: Outline, pixels: [f64; 2]) {
+    let right = ui.max_rect().right();
     let place = t.placement(w, h, outline, pixels);
     let mut offsets = place.offsets(t.anchor, pixels);
     let scale = t.picture_scale(w, h, outline, pixels);
     let (mut percent, mut size, mut angle) = (scale * 100.0, place.size, t.angle_deg);
     let (mut moved, mut factor, mut turned) = (false, None, false);
+    let mut back = None;
+    let filling = t.filling_frame(w, h, outline).zoom;
     egui::Grid::new("transform").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-        ui.label("Anchor").on_hover_text(
+        let row = ui.label("Anchor").on_hover_text(
             "Where the picture stays when the frame's proportions change, in other formats too, and what it grows from. \
              Moving it in the preview sets it to where it is",
         );
+        if reset_arrow(ui, row.rect, right, "anchor", !t.anchor.is_frame(), "Frame: it follows the frame") {
+            back = Some(Back::Anchor);
+        }
         ui.horizontal(|ui| {
             let frame = ui.add(egui::Button::new("Frame").selected(t.anchor.is_frame()));
             if frame.on_hover_text("It follows the frame: in other proportions the frame keeps its middle, as frames always did").clicked() {
@@ -1888,11 +2050,18 @@ fn transform_editor(ui: &mut egui::Ui, t: &mut Transform, [w, h]: [f64; 2], outl
         ];
         for axis in 0..2 {
             let side = (sides[axis] + 1.0) as usize;
-            ui.label(names[axis][side]).on_hover_text(format!("{}, in pixels of the result", hints[axis][side]));
+            let row = ui.label(names[axis][side]).on_hover_text(format!("{}, in pixels of the result", hints[axis][side]));
             moved |= ui.add(egui::DragValue::new(&mut offsets[axis]).speed(1.0).fixed_decimals(0).suffix(" px")).changed();
+            let middles = ["the middle of the frame, across", "the middle of the frame, down"];
+            if reset_arrow(ui, row.rect, right, ("middle", axis), place.center[axis].abs() >= 0.5, middles[axis]) {
+                back = Some(Back::Middle(axis));
+            }
             ui.end_row();
         }
-        ui.label("Scale").on_hover_text("How large the picture is against its own pixels: at 100% a pixel of it is a pixel of the result. It grows from its anchor");
+        let row = ui.label("Scale").on_hover_text("How large the picture is against its own pixels: at 100% a pixel of it is a pixel of the result. It grows from its anchor");
+        if reset_arrow(ui, row.rect, right, "size", (t.zoom / filling - 1.0).abs() > 1e-6, "the size that fills the frame, from its anchor") {
+            back = Some(Back::Size);
+        }
         if ui.add(egui::DragValue::new(&mut percent).speed(0.5).range(0.1..=100_000.0).fixed_decimals(1).suffix(" %")).changed() {
             factor = Some(percent / (scale * 100.0));
         }
@@ -1909,22 +2078,34 @@ fn transform_editor(ui: &mut egui::Ui, t: &mut Transform, [w, h]: [f64; 2], outl
             }
         });
         ui.end_row();
-        ui.label("Angle");
+        let row = ui.label("Angle");
         turned = ui.add(egui::DragValue::new(&mut angle).speed(0.2).fixed_decimals(1).suffix("°")).changed();
+        if reset_arrow(ui, row.rect, right, "angle", t.angle_deg != 0.0, "0°") {
+            back = Some(Back::Angle);
+        }
         ui.end_row();
+        if let Some(crop) = crop_editor(ui, t.crop, t.mirror, [w, h], right) {
+            t.crop = crop;
+        }
     });
-    if moved {
-        *t = t.placed(w, h, outline, pixels, place.center_for(t.anchor, pixels, offsets), place.size[0]);
-    } else if let Some(factor) = factor {
+    match back {
+        Some(Back::Middle(axis)) => {
+            let mut center = place.center;
+            center[axis] = 0.0;
+            *t = t.placed(w, h, outline, pixels, center, place.size[0]);
+        }
+        Some(Back::Size) => *t = t.scaled(w, h, outline, pixels, filling / t.zoom),
+        Some(Back::Angle) => *t = t.turned(w, h, 0.0),
+        Some(Back::Anchor) => t.anchor = Anchor::Frame,
+        None if moved => *t = t.placed(w, h, outline, pixels, place.center_for(t.anchor, pixels, offsets), place.size[0]),
         // From its anchor: the offsets stay.
-        *t = t.scaled(w, h, outline, pixels, factor);
-    } else if turned {
-        *t = t.turned(w, h, angle);
+        None if factor.is_some() => *t = t.scaled(w, h, outline, pixels, factor.unwrap_or(1.0)),
+        None if turned => *t = t.turned(w, h, angle),
+        None => {}
     }
     ui.horizontal_wrapped(|ui| {
         if ui.button("Center").on_hover_text("The picture in the middle of the frame").clicked() {
-            t.cx = 0.5;
-            t.cy = 0.5;
+            *t = t.centered(w, h);
             if !t.anchor.is_frame() {
                 t.anchor = Anchor::Center;
             }
@@ -1952,10 +2133,41 @@ fn transform_editor(ui: &mut egui::Ui, t: &mut Transform, [w, h]: [f64; 2], outl
         if bars.on_hover_text("Black around the picture: the clips under this one are hidden there").clicked() {
             t.bars = !t.bars;
         }
-        if ui.button("Reset").on_hover_text("Back to the start: covering the frame, centered, no turn, no mirror, no bars").clicked() {
-            *t = Transform::default();
+        if ui.button("Reset").on_hover_text("Back to the start: covering the frame, centered, no turn, no mirror, no bars. A crop stays").clicked() {
+            *t = t.reset(w, h, outline);
         }
     });
+}
+
+/// The rows of the crop, in the grid of the Transform: how much is cut off each side of the picture,
+/// in pixels of the video `size`, the sides as they are seen before it is turned; the arrows at
+/// `right`. Returns the crop when one changed.
+fn crop_editor(ui: &mut egui::Ui, crop: Crop, mirror: bool, size: [f64; 2], right: f32) -> Option<Crop> {
+    let seen = crop.seen(mirror);
+    // Each side in pixels: the left and the right of the width, the top and the bottom of the height.
+    let along = |side: usize| size[side % 2];
+    let mut pixels: [f64; 4] = std::array::from_fn(|side| (seen[side] * along(side)).round());
+    let mut changed = None;
+    let hint = "What is cut off this side of the picture, in pixels of the video: the sides as they are seen, before it is turned. \
+                What is left stays where it was; where it is cut, the clips under this one show, or black with bars";
+    for side in [0, 2, 1, 3] {
+        let names = ["Crop left", "Crop top", "Crop right", "Crop bottom"];
+        let row = ui.label(names[side]).on_hover_text(hint);
+        // Up to what leaves the least of the picture with the other side as it is.
+        let most = ((1.0 - MIN_KEPT - seen[(side + 2) % 4]) * along(side)).floor().max(0.0);
+        let field = egui::DragValue::new(&mut pixels[side]).speed(1.0).range(0.0..=most).fixed_decimals(0).suffix(" px");
+        if ui.add(field).on_hover_text(hint).changed() {
+            changed = Some((side, pixels[side]));
+        }
+        if reset_arrow(ui, row.rect, right, ("crop", side), seen[side] > 0.0, "0 px: nothing cut") {
+            changed = Some((side, 0.0));
+        }
+        ui.end_row();
+    }
+    let (side, pixels) = changed?;
+    let mut sides = seen;
+    sides[side] = pixels / along(side);
+    Some(Crop::of_seen(sides, mirror).clamped())
 }
 
 /// The frame's points in a grid of 3×3, the one `anchor` names filled. Returns the point clicked.
@@ -2080,6 +2292,7 @@ fn effects_editor(ui: &mut egui::Ui, clip: &mut Clip, picture: bool, sound: bool
     for (i, effect) in clip.effects.iter_mut().enumerate() {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let right = ui.max_rect().right();
             match effect {
                 Effect::Fade(fade) => {
                     let (name, room) = match fade.edge {
@@ -2094,7 +2307,7 @@ fn effects_editor(ui: &mut egui::Ui, clip: &mut Clip, picture: bool, sound: bool
                             }
                         });
                     });
-                    ui.horizontal(|ui| {
+                    let row = ui.horizontal(|ui| {
                         ui.label("Length");
                         let length = egui::DragValue::new(&mut fade.seconds).speed(0.01).range(0.0..=room.max(0.0)).fixed_decimals(2).suffix(" s");
                         ui.add(length).on_hover_text("No longer than the clip leaves after the other fade");
@@ -2103,7 +2316,12 @@ fn effects_editor(ui: &mut egui::Ui, clip: &mut Clip, picture: bool, sound: bool
                             ui.checkbox(&mut fade.sound, "Sound").on_hover_text("The sound rises from, or falls into, silence");
                         }
                     });
-                    ui.horizontal(|ui| {
+                    // As long as a new one, if the clip has room for that.
+                    let start = DEFAULT_FADE.min(room.max(0.0));
+                    if reset_arrow(ui, row.response.rect, right, ("fade length", i), (fade.seconds - start).abs() > 1e-6, &format!("{start:.2} s")) {
+                        fade.seconds = start;
+                    }
+                    let row = ui.horizontal(|ui| {
                         ui.label("Curve");
                         let (icon, _) = ui.allocate_exact_size(egui::vec2(28.0, 16.0), egui::Sense::hover());
                         ui.painter().rect_stroke(icon, 2.0, egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color));
@@ -2118,6 +2336,9 @@ fn effects_editor(ui: &mut egui::Ui, clip: &mut Clip, picture: bool, sound: bool
                     })
                     .response
                     .on_hover_text("How it goes: an ease in starts slowly, an ease out ends slowly");
+                    if reset_arrow(ui, row.rect, right, ("fade curve", i), fade.curve != Curve::Linear, Curve::Linear.name()) {
+                        fade.curve = Curve::Linear;
+                    }
                 }
                 Effect::Color(color) => {
                     ui.horizontal(|ui| {
@@ -2131,18 +2352,31 @@ fn effects_editor(ui: &mut egui::Ui, clip: &mut Clip, picture: bool, sound: bool
                             }
                         });
                     });
+                    let start = Color::default();
                     egui::Grid::new(("color", i)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                        ui.label("Exposure").on_hover_text("In stops: +1 is twice as bright");
+                        let row = ui.label("Exposure").on_hover_text("In stops: +1 is twice as bright");
                         ui.add(egui::Slider::new(&mut color.exposure, Color::EXPOSURE).step_by(0.05).fixed_decimals(2).suffix(" EV"));
+                        if reset_arrow(ui, row.rect, right, ("exposure", i), color.exposure != start.exposure, "0 EV") {
+                            color.exposure = start.exposure;
+                        }
                         ui.end_row();
-                        ui.label("Contrast");
+                        let row = ui.label("Contrast");
                         ui.add(egui::Slider::new(&mut color.contrast, Color::CONTRAST).step_by(1.0).fixed_decimals(0));
+                        if reset_arrow(ui, row.rect, right, ("contrast", i), color.contrast != start.contrast, "0") {
+                            color.contrast = start.contrast;
+                        }
                         ui.end_row();
-                        ui.label("Saturation").on_hover_text("0 % is black and white");
+                        let row = ui.label("Saturation").on_hover_text("0 % is black and white");
                         ui.add(egui::Slider::new(&mut color.saturation, Color::SATURATION).step_by(1.0).fixed_decimals(0).suffix(" %"));
+                        if reset_arrow(ui, row.rect, right, ("saturation", i), color.saturation != start.saturation, "100 %") {
+                            color.saturation = start.saturation;
+                        }
                         ui.end_row();
-                        ui.label("Temperature").on_hover_text("Colder, bluer to the left; warmer, redder to the right");
+                        let row = ui.label("Temperature").on_hover_text("Colder, bluer to the left; warmer, redder to the right");
                         ui.add(egui::Slider::new(&mut color.temperature, Color::TEMPERATURE).step_by(1.0).fixed_decimals(0));
+                        if reset_arrow(ui, row.rect, right, ("temperature", i), color.temperature != start.temperature, "0") {
+                            color.temperature = start.temperature;
+                        }
                         ui.end_row();
                     });
                 }
@@ -2161,8 +2395,12 @@ fn effects_editor(ui: &mut egui::Ui, clip: &mut Clip, picture: bool, sound: bool
                     });
                     let mut wanted = factor;
                     let slider = egui::Slider::new(&mut wanted, Speed::MIN..=Speed::MAX).logarithmic(true).fixed_decimals(2).prefix("×");
-                    if ui.add(slider).on_hover_text("2 is twice as fast and half as long; 0.5 half as fast. The sound keeps its pitch").changed() {
+                    let row = ui.add(slider).on_hover_text("2 is twice as fast and half as long; 0.5 half as fast. The sound keeps its pitch");
+                    if row.changed() {
                         change = Some((i, EffectChange::Speed(wanted)));
+                    }
+                    if reset_arrow(ui, row.rect, right, ("speed", i), factor != 1.0, &speed_text(1.0)) {
+                        change = Some((i, EffectChange::Speed(1.0)));
                     }
                     ui.horizontal(|ui| {
                         for preset in [0.5, 2.0, 4.0] {
@@ -2191,10 +2429,13 @@ fn effects_editor(ui: &mut egui::Ui, clip: &mut Clip, picture: bool, sound: bool
                             change = Some((i, EffectChange::FreezeFrame(at.clamp(source_in, source_out.max(source_in)))));
                         }
                         ui.end_row();
-                        ui.label("Length");
+                        let row = ui.label("Length");
                         let mut seconds = freeze.seconds;
                         if ui.add(time_value(&mut seconds, fps)).on_hover_text("How long the frame is held").changed() {
                             change = Some((i, EffectChange::FreezeLength(seconds.max(frame))));
+                        }
+                        if reset_arrow(ui, row.rect, right, ("freeze length", i), (freeze.seconds - FREEZE_LENGTH).abs() > 1e-6, &format!("{FREEZE_LENGTH:.0} s")) {
+                            change = Some((i, EffectChange::FreezeLength(FREEZE_LENGTH)));
                         }
                         ui.end_row();
                     });
@@ -2218,8 +2459,12 @@ fn effects_editor(ui: &mut egui::Ui, clip: &mut Clip, picture: bool, sound: bool
                     let mut wanted = factor;
                     let slider = egui::Slider::new(&mut wanted, Speed::MIN..=Speed::MAX).logarithmic(true).fixed_decimals(2).prefix("×");
                     let hover = "How fast this part of its recording plays, whatever the speed of the rest of the clip: 0.5 is half as fast and twice as long. The sound keeps its pitch";
-                    if ui.add(slider).on_hover_text(hover).changed() {
+                    let row = ui.add(slider).on_hover_text(hover);
+                    if row.changed() {
                         change = Some((i, EffectChange::SlowMotionSpeed(wanted)));
+                    }
+                    if reset_arrow(ui, row.rect, right, ("tempo", i), factor != SLOW_MOTION_FACTOR, &speed_text(SLOW_MOTION_FACTOR)) {
+                        change = Some((i, EffectChange::SlowMotionSpeed(SLOW_MOTION_FACTOR)));
                     }
                     ui.horizontal(|ui| {
                         for preset in [0.25, 0.5, 2.0] {

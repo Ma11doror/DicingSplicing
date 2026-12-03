@@ -2,6 +2,7 @@ pub mod editor;
 pub mod export;
 pub mod flash;
 pub mod keys;
+pub mod output;
 pub mod framing;
 pub mod picture;
 pub mod plugins;
@@ -21,11 +22,44 @@ use std::path::{Path, PathBuf};
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "webm", "avi", "m4v"];
 pub const SOUND_EXTENSIONS: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus"];
 /// A GIF of one frame is an image, an animated one a video: ffprobe tells which.
-pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"];
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "apng", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"];
 
 /// How dots of a grip are apart, and how big they are.
 const GRIP_STEP: f32 = 4.0;
 const GRIP_DOT_RADIUS: f32 = 1.1;
+/// How large the arrow that puts a value back is, across.
+const RESET_SIZE: f32 = 16.0;
+
+/// The button that puts a value back as it is at the start: an arrow going round to the left,
+/// painted, level with `row` at the right edge `right` of the panel, so that these buttons make one
+/// column whatever the rows hold. It is there, and can be clicked, only while the value is not what
+/// it is at the start: it shows at a glance what was changed. `to` says what it puts back, for its
+/// hint. Returns whether it was clicked.
+pub fn reset_arrow(ui: &mut Ui, row: Rect, right: f32, id: impl std::hash::Hash, changed: bool, to: &str) -> bool {
+    if !changed {
+        return false;
+    }
+    let rect = Rect::from_center_size(pos2(right - RESET_SIZE / 2.0, row.center().y), vec2(RESET_SIZE, RESET_SIZE));
+    let response = ui.interact(rect, ui.id().with(("back to the start", id)), Sense::click());
+    let (color, width) = if response.hovered() { (flash::COLOR, 2.0) } else { (flash::COLOR.gamma_multiply(0.7), 1.5) };
+    paint_reset_arrow(ui.painter(), rect.center(), RESET_SIZE / 2.0 - 3.0, Stroke::new(width, color));
+    response.on_hover_text(format!("Back to {to}")).clicked()
+}
+
+/// An arrow going round to the left around `center`, its head at the top pointing left: what puts
+/// a value back. Painted: the fonts have no arrows.
+pub fn paint_reset_arrow(painter: &Painter, center: Pos2, radius: f32, stroke: Stroke) {
+    const STEPS: usize = 24;
+    // From the upper left round by the bottom and the right to the top: three hundred degrees.
+    let (from, to) = (210f32.to_radians(), -90f32.to_radians());
+    let at = |angle: f32| center + radius * vec2(angle.cos(), angle.sin());
+    let arc: Vec<Pos2> = (0..=STEPS).map(|i| at(from + (to - from) * i as f32 / STEPS as f32)).collect();
+    let tip = at(to);
+    // Its barbs reach back to the right of the tip, up and down.
+    let barb = |turn: f32| tip + radius * 0.8 * vec2(turn.cos(), turn.sin());
+    painter.add(Shape::line(arc, stroke));
+    painter.add(Shape::line(vec![barb(-0.65), tip, barb(0.65)], stroke));
+}
 
 /// The mark of anything that can be dragged, the same everywhere: dots, `across` by `down`. Six,
 /// three in two rows, on a handle of its own; one row of three where there is little room, along
@@ -206,5 +240,36 @@ mod tests {
         // One folder longer than the room: it shows all the same.
         let one = format!("E:\\{}", "x".repeat(80));
         assert_eq!(short_path(&one), one);
+    }
+
+    #[test]
+    fn the_arrow_back_is_there_only_for_a_changed_value_and_takes_a_click() {
+        let ctx = egui::Context::default();
+        let (row, right) = (Rect::from_min_size(pos2(10.0, 10.0), vec2(200.0, 20.0)), 300.0);
+        let below = row.translate(vec2(0.0, 40.0));
+        let mut clicked = [false; 2];
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    clicked[0] |= reset_arrow(ui, row, right, "changed", true, "100 %");
+                    clicked[1] |= reset_arrow(ui, below, right, "as it is", false, "100 %");
+                });
+            });
+        };
+        let click = |at: Pos2| {
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![]]
+        };
+        frame(Vec::new());
+        // Where the value is as it is at the start, there is nothing to click.
+        for events in click(pos2(right - RESET_SIZE / 2.0, below.center().y)) {
+            frame(events);
+        }
+        // Where it was changed, the arrow at the right edge, level with the row, takes the click.
+        for events in click(pos2(right - RESET_SIZE / 2.0, row.center().y)) {
+            frame(events);
+        }
+        assert_eq!(clicked, [true, false]);
     }
 }

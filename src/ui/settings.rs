@@ -128,7 +128,7 @@ impl SettingsWindow {
         let (sender, receiver) = mpsc::channel();
         let (root, in_use, ctx) = (root.to_owned(), in_use.to_vec(), ctx.clone());
         thread::spawn(move || {
-            let keep: Vec<String> = in_use.iter().filter_map(|source| cache::folder_of(source)).collect();
+            let keep: Vec<String> = in_use.iter().flat_map(|source| cache::folders_of(source)).collect();
             let _ = sender.send(cache::clear_frames(&root, &keep));
             ctx.request_repaint();
         });

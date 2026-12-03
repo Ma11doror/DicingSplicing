@@ -1,11 +1,11 @@
 //! Rendering the edit to a file with ffmpeg, always from the original source.
 
-use crate::core::edit::{Clip, ClipId, Curve, Edge, Run, Sequence, Sizes, SourceId, Span, TrackKind};
+use crate::core::edit::{Clip, ClipId, Curve, Edge, Run, Sequence, Shape, Shapes, SourceId, Span, TrackKind};
 use crate::core::export::{ExportSettings, FrameRate, Rate, VideoCodec, EVEN_LOUDNESS};
 use crate::core::preset::Preset;
 use crate::core::tools;
 use crate::media::geometry::{Mask, Outline, Transform};
-use crate::media::{blend, color, Notify, SourceFile, SourceFiles, OVER_BLACK};
+use crate::media::{blend, color, Notify, SourceFile, SourceFiles};
 use anyhow::{bail, Context, Result};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -78,30 +78,41 @@ fn frame_filter(w: f64, h: f64, t: &Transform, outline: Outline, pixels: [u32; 2
 
 /// The filters that make a picture `w`×`h` what it is on a frame of `pixels`: the part of it that
 /// the frame takes in, cut out and scaled, turned and mirrored, transparent around; and where its
-/// top left corner goes on the frame. None when none of it is on the frame.
-fn placed_filter(w: f64, h: f64, t: &Transform, outline: Outline, pixels: [u32; 2]) -> Option<(String, [i64; 2])> {
+/// top left corner goes on the frame. None when none of it is on the frame. What the crop cuts off
+/// is never taken in: it is transparent like the rest around the picture.
+///
+/// A picture with `transparent` parts is scaled and turned with its colours as much as they show.
+/// Otherwise the colour that a transparent pixel happens to have, often black, would get into the
+/// edges of what shows.
+fn placed_filter(w: f64, h: f64, t: &Transform, outline: Outline, pixels: [u32; 2], transparent: bool) -> Option<(String, [i64; 2])> {
     let [pw, ph] = pixels.map(f64::from);
     let scale = pw / t.size(w, h, outline)[0];
-    // The part of the picture around the turned frame, in whole pixels.
+    // The part of what the crop leaves around the turned frame, in whole pixels.
+    let [kx0, ky0, kx1, ky1] = t.kept(w, h).map(f64::round);
     let corners = t.corners(w, h, outline);
-    let low = |axis: usize| corners.iter().map(|corner| corner[axis]).fold(f64::INFINITY, f64::min).floor().max(0.0);
+    let low = |axis: usize, start: f64| corners.iter().map(|corner| corner[axis]).fold(f64::INFINITY, f64::min).floor().max(start);
     let high = |axis: usize, end: f64| corners.iter().map(|corner| corner[axis]).fold(f64::NEG_INFINITY, f64::max).ceil().min(end);
-    let (x0, y0, x1, y1) = (low(0), low(1), high(0, w), high(1, h));
+    let (x0, y0, x1, y1) = (low(0, kx0), low(1, ky0), high(0, kx1), high(1, ky1));
     if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
         return None;
     }
     let (sw, sh) = (((x1 - x0) * scale).round().max(1.0), ((y1 - y0) * scale).round().max(1.0));
-    let mut steps = vec![format!("format=rgba,crop={}:{}:{x0}:{y0}:exact=1,scale={sw}:{sh}:flags=lanczos,setsar=1", x1 - x0, y1 - y0)];
+    let format = if transparent { "format=gbrap,premultiply=inplace=1" } else { "format=rgba" };
+    let mut steps = vec![format!("{format},crop={}:{}:{x0}:{y0}:exact=1,scale={sw}:{sh}:flags=lanczos,setsar=1", x1 - x0, y1 - y0)];
     let (mut ow, mut oh) = (sw, sh);
     if t.angle_deg.abs() > 1e-6 {
         let angle = t.angle_deg.to_radians();
         let (sin, cos) = (angle.sin().abs(), angle.cos().abs());
         let even_up = |v: f64| (v.ceil() / 2.0).ceil() * 2.0;
         (ow, oh) = (even_up(sw * cos + sh * sin), even_up(sw * sin + sh * cos));
-        steps.push(format!("rotate={angle:.8}:ow={ow}:oh={oh}:c=none"));
+        let rgba = if transparent { "format=rgba," } else { "" };
+        steps.push(format!("{rgba}rotate={angle:.8}:ow={ow}:oh={oh}:c=none"));
     }
     if t.mirror {
         steps.push("hflip".to_owned());
+    }
+    if transparent {
+        steps.push("format=gbrap,unpremultiply=inplace=1".to_owned());
     }
     // Where the middle of that part is on the frame; turning keeps it in the middle.
     let [u, v] = t.source_to_output(w, h, [(x0 + x1) / 2.0, (y0 + y1) / 2.0]);
@@ -142,7 +153,7 @@ struct Layer {
 /// many pieces it lies on. Where one clip gives way to another, a fade begins or ends, or a clip
 /// starts or stops holding a frame or playing in slow motion, falls on the frame nearest to where it
 /// is on the timeline.
-fn pieces(sequence: &Sequence, fps: f64, sizes: Sizes) -> (Vec<Piece>, Vec<Layer>) {
+fn pieces(sequence: &Sequence, fps: f64, shapes: Shapes) -> (Vec<Piece>, Vec<Layer>) {
     let export = sequence.export;
     let frame_at = |t: f64| ((t - export.start) * fps).round().max(0.0) as u64;
     let mut cuts = vec![export.start, export.end];
@@ -167,7 +178,7 @@ fn pieces(sequence: &Sequence, fps: f64, sizes: Sizes) -> (Vec<Piece>, Vec<Layer
             continue;
         }
         let middle = (pair[0] + pair[1]) / 2.0;
-        let stack = sequence.stack_at(middle, sizes);
+        let stack = sequence.stack_at(middle, shapes);
         // The lowest clip, unless less than all of it shows or it blends: then it mixes with the
         // black of the frame, and is laid over a black piece like the clips over it.
         let clip = stack.first().copied().filter(|&id| !sequence.clip(id).mixes());
@@ -202,14 +213,14 @@ fn pieces(sequence: &Sequence, fps: f64, sizes: Sizes) -> (Vec<Piece>, Vec<Layer
     (pieces, layers)
 }
 
-/// The size of each source's picture, as its file says.
-fn sizes_of(files: &SourceFiles) -> impl Fn(SourceId) -> Option<[f64; 2]> + '_ {
-    |source| files.get(&source).map(|file| [file.info.width as f64, file.info.height as f64])
+/// The shape of each source's picture, as its file says.
+fn shapes_of(files: &SourceFiles) -> impl Fn(SourceId) -> Option<Shape> + '_ {
+    |source| files.get(&source).and_then(|file| Shape::of(&file.info))
 }
 
 /// Every clip seen somewhere in the export range, once each.
 fn seen_clips(sequence: &Sequence, files: &SourceFiles) -> Vec<ClipId> {
-    let mut seen: Vec<ClipId> = sequence.layers(sequence.export, &sizes_of(files)).into_iter().flat_map(|(_, stack)| stack).collect();
+    let mut seen: Vec<ClipId> = sequence.layers(sequence.export, &shapes_of(files)).into_iter().flat_map(|(_, stack)| stack).collect();
     seen.sort_by_key(|id| (id.track, id.index));
     seen.dedup();
     seen
@@ -344,8 +355,9 @@ impl Drop for RenderPlan {
 /// Adds an input that starts a little before `start`, and not after `latest`: seeking before the
 /// input saves decoding everything up to it, and decoding covers the rest exactly. Timestamps then
 /// count from where the seek landed. Returns the input's number and where it starts.
-fn add_input(args: &mut Vec<OsString>, inputs: &mut usize, path: &Path, start: f64, end: f64, latest: f64) -> (usize, f64) {
-    let seek = (start - SEEK_MARGIN).min(latest).max(0.0);
+fn add_input(args: &mut Vec<OsString>, inputs: &mut usize, file: &SourceFile, start: f64, end: f64, latest: f64) -> (usize, f64) {
+    let seek = if file.info.from_start { 0.0 } else { (start - SEEK_MARGIN).min(latest).max(0.0) };
+    args.extend(file.info.picture_options().into_iter().map(OsString::from));
     if seek > 0.0 {
         args.push("-ss".into());
         args.push(format!("{seek:.6}").into());
@@ -354,7 +366,7 @@ fn add_input(args: &mut Vec<OsString>, inputs: &mut usize, path: &Path, start: f
     args.push("-t".into());
     args.push(format!("{:.6}", end - seek + 1.0).into());
     args.push("-i".into());
-    args.push(path.into());
+    args.push((&file.path).into());
     *inputs += 1;
     (*inputs - 1, seek)
 }
@@ -365,6 +377,7 @@ fn add_input(args: &mut Vec<OsString>, inputs: &mut usize, path: &Path, start: f
 /// earliest.
 fn add_frame_input(args: &mut Vec<OsString>, inputs: &mut usize, file: &SourceFile, frame: f64) -> (usize, f64) {
     if file.info.image {
+        args.extend(file.info.picture_options().into_iter().map(OsString::from));
         args.push("-i".into());
         args.push((&file.path).into());
         *inputs += 1;
@@ -373,7 +386,7 @@ fn add_frame_input(args: &mut Vec<OsString>, inputs: &mut usize, file: &SourceFi
     let fps = file.info.fps.as_f64();
     let last = ((file.info.duration - 0.5 / fps) * fps).floor().max(0.0) / fps;
     let shown = ((frame * fps + 1e-6).floor() / fps).clamp(0.0, last);
-    let (input, seek) = add_input(args, inputs, &file.path, shown, shown + 1.0 / fps, f64::INFINITY);
+    let (input, seek) = add_input(args, inputs, file, shown, shown + 1.0 / fps, f64::INFINITY);
     // Half a frame early: a frame a little off its place on the grid is still that frame.
     (input, (shown - seek - 0.5 / fps).max(0.0))
 }
@@ -503,7 +516,12 @@ fn fade_chain(fades: &[FadeAt], zero: f64, transparent: bool, name: &str) -> Str
         }
     }
     if !mask.is_empty() {
-        fade += &format!(",split[{name}c][{name}m];[{name}m]alphaextract{mask}[{name}a];[{name}c][{name}a]alphamerge");
+        // The alpha there is, as much of it as the mask says: around the picture and in transparent
+        // parts of it there is none.
+        fade += &format!(
+            ",split[{name}c][{name}m];[{name}m]alphaextract,split[{name}o][{name}w];[{name}w]lut=c0=255{mask}[{name}l];\
+             [{name}o][{name}l]blend=all_mode=multiply[{name}a];[{name}c][{name}a]alphamerge"
+        );
     }
     fade
 }
@@ -532,19 +550,18 @@ fn clip_frames(frames: &Frames, args: &mut Vec<OsString>, inputs: &mut usize, id
         None => frame_filter(file.info.width as f64, file.info.height as f64, &clip.transform, sequence.output.outline(), frames.pixels),
     };
     // The colour comes first: a fade into black ends in black whatever the contrast.
-    let colored = clip.graded().map_or_else(String::new, |grade| color::filters(&grade));
+    let colored = clip.graded().map_or_else(String::new, |grade| color::filters(&grade, file.info.transparent()));
     // Where the frames come from, up to their fades; the fades, by the time the frames have there and
     // the input's start in it; and the rest of the way.
     let (source, fades, zero, rest) = match clip.still.or_else(|| run.is_held().then_some(run.source)) {
         // One frame, coloured and framed once, then repeated at the result's rate. The copies are
         // timed by the clip's own time, from where they start in it, for its fades to go by; then
-        // from 0, as the result's frames. What is transparent in an image is black.
+        // from 0, as the result's frames.
         Some(at) => {
             let (fades, _) = if look.fades { fade_filters_of(clip, own, (0.0, 1.0), false) } else { (Vec::new(), f64::INFINITY) };
             let (input, at) = add_frame_input(args, inputs, file, at);
-            let flat = if file.info.image { format!(",{OVER_BLACK}") } else { String::new() };
             let source = format!(
-                "[{input}:V:0]trim=start={at:.6},trim=end_frame=1{flat}{colored},{frame},loop=loop=-1:size=1,settb=AVTB,setpts=(N/({fps})+{:.6})/TB",
+                "[{input}:V:0]trim=start={at:.6},trim=end_frame=1{colored},{frame},loop=loop=-1:size=1,settb=AVTB,setpts=(N/({fps})+{:.6})/TB",
                 own.0
             );
             (source, fades, 0.0, format!(",setpts=PTS-STARTPTS,fps={fps}:start_time=0,trim=end_frame={count}"))
@@ -560,7 +577,7 @@ fn clip_frames(frames: &Frames, args: &mut Vec<OsString>, inputs: &mut usize, id
             let end = start + count as f64 / rate * speed;
             let a = run.source - (run.span.start - clip.start) * speed;
             let (fades, latest) = if look.fades { fade_filters_of(clip, own, (a, speed), false) } else { (Vec::new(), f64::INFINITY) };
-            let (input, seek) = add_input(args, inputs, &file.path, start, end, latest);
+            let (input, seek) = add_input(args, inputs, file, start, end, latest);
             let (from, to) = (start - seek, end - seek);
             // From the source's moment `start` on, as fast as the clip plays.
             let timed = if speed == 1.0 { format!("PTS{:+.6}/TB", -from) } else { format!("(PTS{:+.6}/TB)/{speed:.6}", -from) };
@@ -597,7 +614,7 @@ fn canvas_frames(frames: &Frames, args: &mut Vec<OsString>, inputs: &mut usize, 
     let name = label.trim_matches(['[', ']']);
     let black = |tag: &str| format!("color=c=black:s={px}x{py}:r={fps},trim=end_frame={count},format=yuv420p,setsar=1[{name}{tag}]");
     let mut filters = vec![black("k")];
-    let placed = placed_filter(file.info.width as f64, file.info.height as f64, &clip.transform, sequence.output.outline(), frames.pixels);
+    let placed = placed_filter(file.info.width as f64, file.info.height as f64, &clip.transform, sequence.output.outline(), frames.pixels, file.info.transparent());
     let laid = match placed {
         Some((chain, [x, y])) => {
             let look = Look { alpha: true, fades: false, placed: Some(chain) };
@@ -633,12 +650,13 @@ fn layer_frames(frames: &Frames, args: &mut Vec<OsString>, inputs: &mut usize, l
     let outline = frames.sequence.output.outline();
     let part = (layer.first, layer.count);
     let raw = format!("[l{n}r]");
-    let (filters, at) = if clip.transform.covers(w, h, outline) {
+    let transparent = frames.files.get(&clip.source).is_some_and(|file| file.info.transparent());
+    let (filters, at) = if !transparent && clip.transform.covers(w, h, outline) {
         (clip_frames(frames, args, inputs, layer.clip, part, &Look::frame(true), &raw)?, [0, 0])
     } else if clip.transform.bars {
         (canvas_frames(frames, args, inputs, layer.clip, part, true, &raw)?, [0, 0])
     } else {
-        let Some((chain, at)) = placed_filter(w, h, &clip.transform, outline, frames.pixels) else { return Ok(None) };
+        let Some((chain, at)) = placed_filter(w, h, &clip.transform, outline, frames.pixels, transparent) else { return Ok(None) };
         (clip_frames(frames, args, inputs, layer.clip, part, &Look { alpha: true, fades: true, placed: Some(chain) }, &raw)?, at)
     };
     // Less than all of it: its alpha that much less, its fades and its edges with it. Rounded.
@@ -701,25 +719,26 @@ fn laid_over(under: &str, n: usize, layer: &Layer, at: [i64; 2], frames: &Frames
     steps.join(";")
 }
 
-/// Whether the picture of `id` covers the whole frame, as far as its file says.
+/// Whether the picture of `id` covers the whole frame, all of it opaque, as far as its file says: it
+/// is drawn as a whole frame then.
 fn covers_frame(frames: &Frames, id: ClipId) -> bool {
     let clip = frames.sequence.clip(id);
     let outline = frames.sequence.output.outline();
-    frames.files.get(&clip.source).is_none_or(|file| clip.transform.covers(file.info.width as f64, file.info.height as f64, outline))
+    frames.files.get(&clip.source).is_none_or(|file| !file.info.transparent() && clip.transform.covers(file.info.width as f64, file.info.height as f64, outline))
 }
 
 /// The picture of the edit as filters into `[v]`: what is at the bottom, its pieces one after
 /// another, and every clip seen over it laid on in its time and place, in the order of the tracks.
 fn picture_graph(frames: &Frames, args: &mut Vec<OsString>, inputs: &mut usize, graph: &mut Vec<String>) -> Result<()> {
     let [px, py] = frames.pixels;
-    let (pieces, layers) = pieces(frames.sequence, frames.rate, &sizes_of(frames.files));
+    let (pieces, layers) = pieces(frames.sequence, frames.rate, &shapes_of(frames.files));
     // Layers whose picture is not on the frame at all are left out.
     let outline = frames.sequence.output.outline();
     let on_frame = |layer: &&Layer| {
         let clip = frames.sequence.clip(layer.clip);
         let Some(file) = frames.files.get(&clip.source) else { return true };
         let (w, h) = (file.info.width as f64, file.info.height as f64);
-        clip.transform.bars || clip.transform.covers(w, h, outline) || placed_filter(w, h, &clip.transform, outline, frames.pixels).is_some()
+        clip.transform.bars || clip.transform.covers(w, h, outline) || placed_filter(w, h, &clip.transform, outline, frames.pixels, false).is_some()
     };
     let layers: Vec<&Layer> = layers.iter().filter(on_frame).collect();
     let bottom = if layers.is_empty() { "[v]".to_owned() } else { "[bottom]".to_owned() };
@@ -786,7 +805,7 @@ pub fn plan(files: &SourceFiles, sequence: &Sequence, output: &Path) -> Result<R
             let (start, end) = (run.source_time(span.start), run.source_time(span.end));
             let a = run.source - (run.span.start - clip.start) * speed;
             let (clip_fades, latest) = fade_filters_of(clip, (span.start - clip.start, span.end - clip.start), (a, speed), true);
-            let (input, seek) = add_input(&mut args, &mut inputs, &file.path, start, end, latest);
+            let (input, seek) = add_input(&mut args, &mut inputs, file, start, end, latest);
             let (from, to) = (start - seek, end - seek);
             let lead = span.start - export.start;
             // The clip's own fades, by the input's timestamps, which `atrim` leaves as they are.
@@ -943,6 +962,25 @@ pub fn frame_task(files: &SourceFiles, sequence: &Sequence, time: f64, output: &
     plan.args.extend(["-map", "[v]", "-frames:v", "1", "-update", "1"].map(OsString::from));
     plan.args.push((&part).into());
     Ok(RenderTask { plan, part, output: output.to_owned() })
+}
+
+/// What ffmpeg has to do to draw `count` frames of the edit from timeline `from` on as the export
+/// does, for the preview: the frames of the result's size and rate, as plain RGB, one after another
+/// to its output. Returns the plan with the frames' size and how many there are a second.
+pub fn preview_plan(files: &SourceFiles, sequence: &Sequence, from: f64, count: usize) -> Result<(RenderPlan, [usize; 2], f64)> {
+    let (fps, rate) = frame_rate(sequence, files);
+    // An edit of those frames: the rate stays the one of the whole export range.
+    let mut part = sequence.clone();
+    part.export = Span { start: from, end: from + count as f64 / rate };
+    let pixels = sequence.settings.pixels(sequence.output);
+    let mut args: Vec<OsString> = ["-v", "error", "-nostdin", "-nostats"].map(OsString::from).to_vec();
+    let mut graph = Vec::new();
+    picture_graph(&Frames { files, sequence: &part, fps: &fps, rate, pixels }, &mut args, &mut 0, &mut graph)?;
+    let mut plan = RenderPlan::new(args, part.export.len());
+    plan.set_graph(&graph)?;
+    let count = count.to_string();
+    plan.args.extend(["-map", "[v]", "-frames:v", &count, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"].map(OsString::from));
+    Ok((plan, pixels.map(|side| side as usize), rate))
 }
 
 /// What is worth knowing before the render.
@@ -1146,7 +1184,7 @@ mod tests {
     const H: u32 = 360;
 
     fn info(duration: f64) -> MediaInfo {
-        MediaInfo { duration, width: W, height: H, fps: Rational { num: 25, den: 1 }, has_audio: true, image: false }
+        MediaInfo { duration, width: W, height: H, fps: Rational { num: 25, den: 1 }, has_audio: true, image: false, alpha: Default::default(), from_start: false }
     }
 
     fn sequence(duration: f64) -> Sequence {
@@ -1283,7 +1321,7 @@ mod tests {
         let filter = frame_filter(1920.0, 1080.0, &middle, outline, [400, 400]);
         assert!(filter.contains("rotate=") && !filter.contains("pad="), "{filter}");
 
-        let corner = Transform { cx: 0.2, cy: 0.5, zoom: 1.0, angle_deg: 30.0, mirror: true, bars: false, anchor: Anchor::Frame };
+        let corner = Transform { cx: 0.2, cy: 0.5, zoom: 1.0, angle_deg: 30.0, mirror: true, bars: false, anchor: Anchor::Frame, crop: Default::default() };
         let filter = frame_filter(1920.0, 1080.0, &corner, outline, [400, 400]);
         assert!(filter.starts_with("pad="), "{filter}");
         assert!(filter.contains("hflip"), "{filter}");
@@ -1291,7 +1329,7 @@ mod tests {
 
     /// What is at the bottom of the result's frames, with sources of `W`×`H`.
     fn bottom(s: &Sequence, fps: f64) -> Vec<Piece> {
-        pieces(s, fps, &|_| Some([W as f64, H as f64])).0
+        pieces(s, fps, &|_| Some(Shape { size: [W as f64, H as f64], transparent: false })).0
     }
 
     #[test]
@@ -1349,16 +1387,16 @@ mod tests {
         above.set_fade_length(Edge::Out, 2.0);
         s.tracks.push(Track { id: 1, clips: vec![above], ..Track::default() });
         let (below, top) = (Some(ClipId { track: 0, index: 0 }), ClipId { track: 1, index: 0 });
-        let sizes = |_: SourceId| Some([W as f64, H as f64]);
+        let shapes = |_: SourceId| Some(Shape { size: [W as f64, H as f64], transparent: false });
         let piece = |first, count, clip| Piece { first, count, clip };
         let layer = |first, count| Layer { first, count, clip: top };
         // While it fades, the clip under it is at the bottom and it lies over it.
         let expected = (vec![piece(0, 50, below), piece(50, 10, Some(top)), piece(60, 40, below)], vec![layer(40, 10), layer(60, 20)]);
-        assert_eq!(pieces(&s, 10.0, &sizes), expected);
+        assert_eq!(pieces(&s, 10.0, &shapes), expected);
 
         // Nothing under it: it fades into black, in one piece with the rest of it.
         s.tracks[0].hidden = true;
-        assert_eq!(pieces(&s, 10.0, &sizes), (vec![piece(0, 40, None), piece(40, 40, Some(top)), piece(80, 20, None)], vec![]));
+        assert_eq!(pieces(&s, 10.0, &shapes), (vec![piece(0, 40, None), piece(40, 40, Some(top)), piece(80, 20, None)], vec![]));
         // Only the sound fades: the picture is whole.
         s.tracks[0].hidden = false;
         for effect in &mut s.tracks[1].clips[0].effects {
@@ -1366,7 +1404,7 @@ mod tests {
                 fade.picture = false;
             }
         }
-        assert_eq!(pieces(&s, 10.0, &sizes), (vec![piece(0, 40, below), piece(40, 40, Some(top)), piece(80, 20, below)], vec![]));
+        assert_eq!(pieces(&s, 10.0, &shapes), (vec![piece(0, 40, below), piece(40, 40, Some(top)), piece(80, 20, below)], vec![]));
     }
 
     #[test]
@@ -1376,17 +1414,17 @@ mod tests {
         s.tracks.push(Track { id: 1, clips: vec![Clip { start: 2.0, ..Clip::of(1, "b".into(), 6.0) }], ..Track::default() });
         let (below, above) = (ClipId { track: 0, index: 0 }, ClipId { track: 1, index: 0 });
         s.clip_mut(above).transform.zoom = 0.33;
-        let sizes = |_: SourceId| Some([W as f64, H as f64]);
+        let shapes = |_: SourceId| Some(Shape { size: [W as f64, H as f64], transparent: false });
         let piece = |first, count, clip| Piece { first, count, clip };
         let laid = vec![Layer { first: 20, count: 60, clip: above }];
-        assert_eq!(pieces(&s, 10.0, &sizes), (vec![piece(0, 100, Some(below))], laid.clone()));
+        assert_eq!(pieces(&s, 10.0, &shapes), (vec![piece(0, 100, Some(below))], laid.clone()));
         // A cut under it does not cut it: one input for all of it.
         assert!(s.split(below, 5.0, 0.1).is_some());
         let after = ClipId { track: 0, index: 1 };
-        assert_eq!(pieces(&s, 10.0, &sizes), (vec![piece(0, 50, Some(below)), piece(50, 50, Some(after))], laid));
+        assert_eq!(pieces(&s, 10.0, &shapes), (vec![piece(0, 50, Some(below)), piece(50, 50, Some(after))], laid));
         // With nothing under it, it is at the bottom, over black.
         s.tracks[0].hidden = true;
-        assert_eq!(pieces(&s, 10.0, &sizes), (vec![piece(0, 20, None), piece(20, 60, Some(above)), piece(80, 20, None)], vec![]));
+        assert_eq!(pieces(&s, 10.0, &shapes), (vec![piece(0, 20, None), piece(20, 60, Some(above)), piece(80, 20, None)], vec![]));
     }
 
     #[test]
@@ -1627,9 +1665,8 @@ mod tests {
         let graph = |s: &Sequence| plan(&files, s, Path::new("out.mp4")).unwrap().args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
         let all = graph(&s);
         assert!(all.contains("-t 3.000000 -i a.mp4 -i logo.png "), "{all}");
-        // Made black where it is transparent and framed once, then held: 75 frames, its fade by
-        // its own time.
-        assert!(all.contains("[1:V:0]trim=start=0.000000,trim=end_frame=1,format=rgba,premultiply=inplace=1,crop="), "{all}");
+        // Framed once, then held: 75 frames, its fade by its own time.
+        assert!(all.contains("[1:V:0]trim=start=0.000000,trim=end_frame=1,crop="), "{all}");
         assert!(
             all.contains(
                 ",setsar=1,loop=loop=-1:size=1,settb=AVTB,setpts=(N/(25/1)+0.000000)/TB,fade=t=in:st=0.000000:d=1.000000,\
@@ -1642,6 +1679,12 @@ mod tests {
         assert_eq!(frame_rate(&s, &files).0, "25/1");
         s.export.start = 2.5;
         assert!(graph(&s).contains("setpts=(N/(30)+0.500000)/TB,fade=t=in:st=0.000000:d=1.000000,"), "{}", graph(&s));
+        // One with transparent parts is laid where it is, with its alpha, though it covers the frame.
+        let mut clear = files.clone();
+        clear.get_mut(&1).unwrap().info.alpha = probe::Alpha::Frames;
+        let laid = plan(&clear, &s, Path::new("out.mp4")).unwrap().args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        assert!(laid.contains("trim=end_frame=1,format=gbrap,premultiply=inplace=1,crop=") && laid.contains("format=gbrap,unpremultiply=inplace=1,loop="), "{laid}");
+        assert!(laid.contains("overlay=x=0:y=0:"), "{laid}");
         assert_eq!(frame_rate(&s, &files), ("30".to_owned(), 30.0));
         s.export = s.clip(logo).span();
         // No sound of its own: only the video's is heard.
@@ -2014,16 +2057,16 @@ mod tests {
         let cases: [(PresetId, Ratio, Transform); 10] = [
             // With bars: the whole picture in a tall frame, then a frame reaching past the corner.
             (PresetId::Custom, rect(9.0, 16.0), Transform::default().showing_whole_picture(w, h, vertical)),
-            (PresetId::Custom, rect(16.0, 10.0), Transform { cx: 0.2, cy: 0.75, zoom: 0.7, angle_deg: 20.0, mirror: false, bars: true, anchor: Anchor::Frame }),
-            (PresetId::TelegramCircle, rect(1.0, 1.0), Transform { cx: 0.1, cy: 0.5, zoom: 0.8, angle_deg: 0.0, mirror: true, bars: true, anchor: Anchor::Frame }),
-            (PresetId::Custom, rect(9.0, 16.0), Transform { cx: 0.3, cy: 0.5, zoom: 1.4, angle_deg: 0.0, mirror: false, bars: false, anchor: Anchor::Frame }),
-            (PresetId::Custom, rect(16.0, 10.0), Transform { cx: 0.55, cy: 0.45, zoom: 1.6, angle_deg: 25.0, mirror: false, bars: false, anchor: Anchor::Frame }),
-            (PresetId::Custom, rect(9.0, 16.0), Transform { cx: 0.5, cy: 0.5, zoom: 2.2, angle_deg: -70.0, mirror: false, bars: false, anchor: Anchor::Frame }),
-            (PresetId::Custom, rect(4.0, 3.0), Transform { cx: 0.5, cy: 0.5, zoom: 2.0, angle_deg: 12.0, mirror: true, bars: false, anchor: Anchor::Frame }),
-            (PresetId::Custom, rect(16.0, 9.0), Transform { cx: 0.5, cy: 0.5, zoom: 1.0, angle_deg: 0.0, mirror: true, bars: false, anchor: Anchor::Frame }),
-            (PresetId::TelegramCircle, rect(1.0, 1.0), Transform { cx: 0.5, cy: 0.5, zoom: 1.3, angle_deg: 45.0, mirror: false, bars: false, anchor: Anchor::Frame }),
+            (PresetId::Custom, rect(16.0, 10.0), Transform { cx: 0.2, cy: 0.75, zoom: 0.7, angle_deg: 20.0, mirror: false, bars: true, anchor: Anchor::Frame, crop: Default::default() }),
+            (PresetId::TelegramCircle, rect(1.0, 1.0), Transform { cx: 0.1, cy: 0.5, zoom: 0.8, angle_deg: 0.0, mirror: true, bars: true, anchor: Anchor::Frame, crop: Default::default() }),
+            (PresetId::Custom, rect(9.0, 16.0), Transform { cx: 0.3, cy: 0.5, zoom: 1.4, angle_deg: 0.0, mirror: false, bars: false, anchor: Anchor::Frame, crop: Default::default() }),
+            (PresetId::Custom, rect(16.0, 10.0), Transform { cx: 0.55, cy: 0.45, zoom: 1.6, angle_deg: 25.0, mirror: false, bars: false, anchor: Anchor::Frame, crop: Default::default() }),
+            (PresetId::Custom, rect(9.0, 16.0), Transform { cx: 0.5, cy: 0.5, zoom: 2.2, angle_deg: -70.0, mirror: false, bars: false, anchor: Anchor::Frame, crop: Default::default() }),
+            (PresetId::Custom, rect(4.0, 3.0), Transform { cx: 0.5, cy: 0.5, zoom: 2.0, angle_deg: 12.0, mirror: true, bars: false, anchor: Anchor::Frame, crop: Default::default() }),
+            (PresetId::Custom, rect(16.0, 9.0), Transform { cx: 0.5, cy: 0.5, zoom: 1.0, angle_deg: 0.0, mirror: true, bars: false, anchor: Anchor::Frame, crop: Default::default() }),
+            (PresetId::TelegramCircle, rect(1.0, 1.0), Transform { cx: 0.5, cy: 0.5, zoom: 1.3, angle_deg: 45.0, mirror: false, bars: false, anchor: Anchor::Frame, crop: Default::default() }),
             // The square around this circle reaches outside the picture when turned.
-            (PresetId::TelegramCircle, rect(1.0, 1.0), Transform { cx: 0.0, cy: 0.5, zoom: 1.0, angle_deg: 33.0, mirror: true, bars: false, anchor: Anchor::Frame }),
+            (PresetId::TelegramCircle, rect(1.0, 1.0), Transform { cx: 0.0, cy: 0.5, zoom: 1.0, angle_deg: 33.0, mirror: true, bars: false, anchor: Anchor::Frame, crop: Default::default() }),
         ];
         for (n, (preset, ratio, transform)) in cases.into_iter().enumerate() {
             let output = Output { preset, custom: ratio };
@@ -2443,6 +2486,371 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A cropped picture: what is left stays where it was, and what is cut shows what is under it,
+    /// or black with bars; the preview puts the same frame together.
+    #[test]
+    fn a_crop_cuts_the_picture_and_what_is_under_shows_there() {
+        use crate::core::edit::Blend;
+        use crate::media::geometry::Crop;
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = temp_dir("crop");
+        let paths = [("gray.mp4", "0x808080"), ("warm.mp4", "0xc04020")].map(|(name, color)| make_solid(&dir, name, color, 25, (320, 180), None));
+        let solid = MediaInfo { width: 320, height: 180, fps: Rational { num: 25, den: 1 }, has_audio: false, ..info(10.0) };
+        let files: SourceFiles = paths.iter().enumerate().map(|(id, path)| (id as SourceId, SourceFile { path: path.clone(), info: solid.clone() })).collect();
+        // Gray under all of it. Warm over it, cut: 0..1 s as it is, 1..2 s in Screen, 2..3 s with bars.
+        let mut s = Sequence::new(Clip::of(0, "gray".into(), 3.0));
+        s.output = Output { preset: PresetId::Landscape, ..Output::default() };
+        s.settings.size = OutputSize::LongSide(640);
+        s.settings.rate = Rate::Quality(10);
+        s.settings.speed = Speed::Veryfast;
+        s.settings.audio_codec = AudioCodec::None;
+        s.settings.frame_rate = FrameRate::Fixed(25.0);
+        s.settings.fades = (0.0, 0.0);
+        let (outline, pixels, w, h) = (s.output.outline(), [640.0, 360.0], 320.0, 180.0);
+        let crop = Crop { left: 0.25, top: 0.2, right: 0.1, bottom: 0.3 };
+        let cut = |start: f64, blend: Blend, bars: bool| {
+            let mut clip = Clip { start, blend, ..Clip::of(1, "warm".into(), 1.0) };
+            clip.transform.crop = crop;
+            clip.transform.bars = bars;
+            clip
+        };
+        s.tracks.push(Track { id: 1, clips: vec![cut(0.0, Blend::Normal, false), cut(1.0, Blend::Screen, false), cut(2.0, Blend::Normal, true)], ..Track::default() });
+        s.export = Span { start: 0.0, end: 3.0 };
+        let path = render_all(&files, &s, &dir.join("crop.mp4"));
+        let color_at = |t: f64, x: usize, y: usize| {
+            let rgb = rgb_at(&path, t, 640, 360);
+            let i = (y * 640 + x) * 3;
+            [rgb[i], rgb[i + 1], rgb[i + 2]]
+        };
+        let near = |got: [u8; 3], want: [u8; 3], what: &str| {
+            assert!(got.iter().zip(want).all(|(got, want)| (i32::from(*got) - i32::from(want)).abs() <= 6), "{what}: {got:?}, not {want:?}");
+        };
+        let (gray, warm) = ([128, 128, 128], [192, 64, 32]);
+        // What is left: from x 160 to 576 and y 72 to 252 of the frame, where it was whole.
+        near(color_at(0.5, 400, 150), warm, "what is left");
+        for (x, y) in [(100, 50), (620, 330), (300, 30), (300, 300)] {
+            near(color_at(0.5, x, y), gray, &format!("cut, at {x}, {y}"));
+        }
+        for (inside, outside) in [((165, 150), (155, 150)), ((400, 77), (400, 67)), ((571, 150), (581, 150)), ((400, 247), (400, 257))] {
+            near(color_at(0.5, inside.0, inside.1), warm, &format!("inside its edge at {inside:?}"));
+            near(color_at(0.5, outside.0, outside.1), gray, &format!("past its edge at {outside:?}"));
+        }
+        // With bars, what is cut is black, and hides what is under it.
+        near(color_at(2.5, 100, 50), [0, 0, 0], "cut, with bars");
+        near(color_at(2.5, 400, 150), warm, "what is left, with bars");
+        // In Screen: the preview's frame is the file's.
+        let flat = |rgb: [u8; 3]| egui::ColorImage::new([32, 18], egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+        let (gray_image, warm_image) = (flat(color_at(0.5, 100, 50)), flat(color_at(0.5, 400, 150)));
+        let (base, screen) = (&s.tracks[0].clips[0], &s.tracks[1].clips[1]);
+        let sheets = [
+            blend::Sheet { image: &gray_image, source: [w, h], transform: base.transform, opacity: 1.0, blend: base.blend },
+            blend::Sheet { image: &warm_image, source: [w, h], transform: screen.transform, opacity: 1.0, blend: screen.blend },
+        ];
+        let preview = blend::compose(&sheets, outline, pixels, [640, 360]);
+        for (x, y) in [(100, 50), (400, 150), (165, 150), (155, 150), (400, 257)] {
+            let [r, g, b, _] = preview.pixels[y * 640 + x].to_array();
+            near(color_at(1.5, x, y), [r, g, b], &format!("the preview's frame at {x}, {y}"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `picture`, ffmpeg's source of one with an alpha channel, in an image and in every kind of video
+    /// that keeps it, as far as this ffmpeg writes and reads them.
+    fn make_clear_files(dir: &Path, picture: &str) -> Vec<(&'static str, PathBuf)> {
+        let (encoders, decoders) = (tools::encoders(), tools::decoders());
+        let has = |list: &[String], name: &str| list.iter().any(|known| known == name);
+        let mut made = Vec::new();
+        let formats: &[(&str, &str, &str, &[&str])] = &[
+            ("image", "clear.png", "png", &["-frames:v", "1"]),
+            ("PNG in MOV", "png.mov", "png", &["-c:v", "png", "-pix_fmt", "rgba"]),
+            ("Animation in MOV", "animation.mov", "qtrle", &["-c:v", "qtrle", "-pix_fmt", "argb"]),
+            ("ProRes 4444", "prores.mov", "prores", &["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]),
+            ("WebM VP8", "vp8.webm", "libvpx", &["-c:v", "libvpx", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-b:v", "8M"]),
+            ("WebM VP9", "vp9.webm", "libvpx-vp9", &["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "8M"]),
+            ("animated PNG", "clear.apng", "apng", &["-c:v", "apng", "-pix_fmt", "rgba"]),
+            ("animated WebP", "clear.webp", "webp_anim", &["-c:v", "libwebp_anim", "-lossless", "1"]),
+        ];
+        for (name, file, decoder, args) in formats {
+            if (args[0] == "-c:v" && !has(&encoders, args[1])) || !has(&decoders, decoder) {
+                eprintln!("this ffmpeg does not write or read it, skipping {name}");
+                continue;
+            }
+            let path = dir.join(file);
+            let mut all = vec!["-f", "lavfi", "-i", picture];
+            all.extend(*args);
+            all.push(path.to_str().unwrap());
+            ffmpeg(&all);
+            made.push((*name, path));
+        }
+        made
+    }
+
+    /// A picture with transparent parts: the left half red, the right half green with half of it
+    /// showing, nothing of the top quarter, which is white where it does not show.
+    fn make_clear(dir: &Path, seconds: u32) -> Vec<(&'static str, PathBuf)> {
+        let picture = format!(
+            "nullsrc=s=320x180:r=25:d={seconds},format=rgba,geq=r='if(lt(Y,45),255,if(lt(X,160),255,0))':g='if(lt(Y,45),255,if(lt(X,160),0,255))':b='if(lt(Y,45),255,0)':a='if(lt(Y,45),0,if(lt(X,160),255,128))'"
+        );
+        make_clear_files(dir, &picture)
+    }
+
+    /// `make_clear`'s picture as the preview has it: the colours as much as they show.
+    fn clear_picture() -> egui::ColorImage {
+        let pixels = (0..180 * 320).map(|i| match (i / 320, i % 320) {
+            (0..45, _) => egui::Color32::TRANSPARENT,
+            (_, 0..160) => egui::Color32::from_rgb(255, 0, 0),
+            _ => egui::Color32::from_rgba_premultiplied(0, 128, 0, 128),
+        });
+        egui::ColorImage { size: [320, 180], pixels: pixels.collect() }
+    }
+
+    /// Pictures with transparent parts in the file, in every way a clip can be: each against what the
+    /// formula says, and against the preview, which puts the same frame together.
+    #[test]
+    fn transparent_pictures_are_in_the_file_as_the_preview_has_them() {
+        use crate::core::edit::{Blend, Color, Effect};
+        use crate::media::geometry::Crop;
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = temp_dir("transparent");
+        let gray = make_solid(&dir, "gray.mp4", "0x808080", 25, (320, 180), None);
+        let (outline, pixels, w, h) = (Outline { aspect: 16.0 / 9.0, mask: Mask::Rect }, [640.0, 360.0], 320.0, 180.0);
+        // The middles of its three parts, in its own pixels: red, green half showing, nothing.
+        let points = [[80.0, 110.0], [240.0, 110.0], [160.0, 22.0]];
+        let (red, green) = ([255.0, 0.0, 0.0], [0.0, 255.0, 0.0]);
+        let over = |color: [f64; 3], alpha: f64, under: f64| color.map(|c| c * alpha + under * (1.0 - alpha));
+        let half = 128.0 / 255.0;
+
+        struct Case {
+            name: &'static str,
+            change: fn(&mut Clip),
+            /// The moment of the timeline to look at.
+            at: f64,
+            /// How much of the picture shows then, besides its own alpha.
+            level: f64,
+        }
+        let case = |name, change: fn(&mut Clip), at, level| Case { name, change, at, level };
+        let cases = [
+            case("whole frame", |_| {}, 1.0, 1.0),
+            case("half the frame", |clip| clip.transform.zoom = 0.5, 1.0, 1.0),
+            case("turned", |clip| (clip.transform.zoom, clip.transform.angle_deg) = (0.5, 40.0), 1.0, 1.0),
+            case("turned a quarter, mirrored", |clip| (clip.transform.zoom, clip.transform.angle_deg, clip.transform.mirror) = (0.5, 90.0, true), 1.0, 1.0),
+            case("cropped", |clip| clip.transform.crop = Crop { left: 0.1, top: 0.05, right: 0.15, bottom: 0.1 }, 1.0, 1.0),
+            case("half of it showing", |clip| clip.opacity = 0.5, 1.0, 0.5),
+            case("fading in", |clip| {
+                clip.add_fade(Edge::In);
+                clip.set_fade_length(Edge::In, 2.0);
+            }, 1.0, 0.5),
+            case("fading in by a curve, turned", |clip| {
+                (clip.transform.zoom, clip.transform.angle_deg) = (0.5, 40.0);
+                clip.add_fade(Edge::In);
+                clip.set_fade_length(Edge::In, 2.0);
+                clip.set_fade_curve(Edge::In, Curve::EaseIn);
+            }, 1.0, 0.25),
+            case("with bars, half the frame", |clip| (clip.transform.zoom, clip.transform.bars) = (0.5, true), 1.0, 1.0),
+            case("in Screen", |clip| clip.blend = Blend::Screen, 1.0, 1.0),
+            case("black and white", |clip| {
+                clip.add_color();
+                if let Some(Effect::Color(color)) = clip.effects.iter_mut().find(|effect| matches!(effect, Effect::Color(_))) {
+                    *color = Color { saturation: 0.0, ..Color::default() };
+                }
+            }, 1.0, 1.0),
+            case("alone", |_| {}, 1.0, 1.0),
+            case("alone, half the frame, turned", |clip| (clip.transform.zoom, clip.transform.angle_deg) = (0.5, 40.0), 1.0, 1.0),
+            case("alone, fading in by a curve", |clip| {
+                clip.add_fade(Edge::In);
+                clip.set_fade_length(Edge::In, 2.0);
+                clip.set_fade_curve(Edge::In, Curve::EaseIn);
+            }, 1.0, 0.25),
+        ];
+        for (format, clear) in make_clear(&dir, 3) {
+            let files: SourceFiles = [(0, &gray), (1, &clear)].into_iter().map(|(id, path)| (id, SourceFile { path: path.clone(), info: probe::probe(path).unwrap() })).collect();
+            assert!(files[&1].info.transparent(), "{format}");
+            // An image and one kind of video in every way; the others, which differ in how they are
+            // read, in a few.
+            let every = ["image", "PNG in MOV"].contains(&format);
+            for case in cases.iter().filter(|case| every || ["whole frame", "fading in by a curve, turned", "in Screen"].contains(&case.name)) {
+                let mut top = if files[&1].info.image { Clip { source_out: 3.0, ..Clip::image(1, "clear".into()) } } else { Clip::of(1, "clear".into(), 3.0) };
+                (case.change)(&mut top);
+                // Over gray, or over nothing: black.
+                let alone = case.name.starts_with("alone");
+                let mut s = Sequence::new(if alone { top.clone() } else { Clip::of(0, "gray".into(), 3.0) });
+                s.output = Output { preset: PresetId::Landscape, ..Output::default() };
+                s.settings.size = OutputSize::LongSide(640);
+                s.settings.rate = Rate::Quality(6);
+                s.settings.speed = Speed::Veryfast;
+                s.settings.audio_codec = AudioCodec::None;
+                s.settings.frame_rate = FrameRate::Fixed(25.0);
+                s.settings.fades = (0.0, 0.0);
+                if !alone {
+                    s.tracks.push(Track { id: 1, clips: vec![top], ..Track::default() });
+                }
+                s.export = Span { start: 0.0, end: 2.0 };
+                let path = render_all(&files, &s, &dir.join("clear.mp4"));
+                let rgb = rgb_at(&path, case.at, 640, 360);
+                let at = |x: f64, y: f64| {
+                    let i = (y as usize * 640 + x as usize) * 3;
+                    [rgb[i], rgb[i + 1], rgb[i + 2]]
+                };
+                let what = format!("{format}, {}", case.name);
+                let near = |got: [u8; 3], want: [f64; 3], where_: &str| {
+                    assert!(got.iter().zip(want).all(|(got, want)| (f64::from(*got) - want).abs() <= 7.0), "{what}, {where_}: {got:?}, not {want:?}");
+                };
+                let clip = &s.tracks.last().unwrap().clips[0];
+                let t = clip.transform;
+                let scale = t.picture_scale(w, h, outline, pixels);
+                let on_frame = |p: [f64; 2]| {
+                    let [u, v] = t.source_to_output(w, h, p);
+                    [320.0 + u * scale, 180.0 + v * scale]
+                };
+                let under = if alone || t.bars { 0.0 } else { 128.0 };
+                let (red, green) = match case.name {
+                    // Screen over gray; black and white by its brightness.
+                    "in Screen" => ([255.0, 128.0, 128.0], [128.0, 255.0, 128.0]),
+                    "black and white" => ([54.0; 3], [182.0; 3]),
+                    _ => (red, green),
+                };
+                for (point, want, where_) in [(points[0], over(red, case.level, under), "red"), (points[1], over(green, half * case.level, under), "green"), (points[2], [under; 3], "nothing")] {
+                    let [x, y] = on_frame(point);
+                    near(at(x, y), want, where_);
+                }
+                // Beside a picture smaller than the frame, or turned: what is under it, or the bars.
+                if t.zoom < 1.0 {
+                    near(at(20.0, 20.0), [under; 3], "beside it");
+                    near(at(168.0, 98.0), [under; 3], "just at the corner of where it is");
+                }
+                // The preview's frame, put together from the same pictures.
+                let mut picture = clear_picture();
+                if let Some(color) = clip.graded() {
+                    color::Grade::new(&color).apply(&mut picture.pixels);
+                }
+                let flat = egui::ColorImage::new([32, 18], if alone { egui::Color32::BLACK } else { egui::Color32::from_rgb(128, 128, 128) });
+                let base = &s.tracks[0].clips[0];
+                let sheets = [
+                    blend::Sheet { image: &flat, source: [w, h], transform: base.transform, opacity: 1.0, blend: base.blend },
+                    blend::Sheet { image: &picture, source: [w, h], transform: t, opacity: clip.opacity_at(case.at), blend: clip.blend },
+                ];
+                let preview = blend::compose(&sheets, outline, pixels, [640, 360]);
+                for point in points.into_iter().chain([[100.0, 60.0], [200.0, 150.0]]) {
+                    let [x, y] = on_frame(point);
+                    let [r, g, b, _] = preview.pixels[y as usize * 640 + x as usize].to_array();
+                    near(at(x, y), [r, g, b].map(f64::from), &format!("the preview at {x:.0}, {y:.0}"));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A transparent video cut from its middle, and a frame of it held: the moments asked for, however
+    /// the file has to be read; and its sound with it.
+    #[test]
+    fn a_transparent_video_plays_and_holds_the_moments_asked_for() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = temp_dir("moments");
+        let gray = make_solid(&dir, "gray.mp4", "0x808080", 25, (320, 180), None);
+        // A second of red, one of green, one of blue, on the left; nothing on the right.
+        let picture = "nullsrc=s=320x180:r=25:d=3,format=rgba,geq=r='255*lt(T,1)':g='255*gte(T,1)*lt(T,2)':b='255*gte(T,2)':a='if(lt(X,160),255,0)'";
+        for (format, clear) in make_clear_files(&dir, picture).into_iter().filter(|(format, _)| *format != "image") {
+            let files: SourceFiles = [(0, &gray), (1, &clear)].into_iter().map(|(id, path)| (id, SourceFile { path: path.clone(), info: probe::probe(path).unwrap() })).collect();
+            let mut s = Sequence::new(Clip::of(0, "gray".into(), 6.0));
+            s.output = Output { preset: PresetId::Landscape, ..Output::default() };
+            s.settings.size = OutputSize::LongSide(320);
+            s.settings.rate = Rate::Quality(6);
+            s.settings.audio_codec = AudioCodec::None;
+            s.settings.frame_rate = FrameRate::Fixed(25.0);
+            s.settings.fades = (0.0, 0.0);
+            // From 0.6 s of it on; its frame at 1.5 s held for 1 s.
+            s.tracks.push(Track { id: 1, clips: vec![Clip { source_in: 0.6, source_out: 3.0, ..Clip::of(1, "clear".into(), 3.0) }], ..Track::default() });
+            let top = ClipId { track: 1, index: 0 };
+            assert!(s.freeze(top, 0.9, 1.0), "{format}");
+            s.export = Span { start: 0.0, end: 3.4 };
+            let path = render_all(&files, &s, &dir.join("moments.mp4"));
+            for (t, want) in [(0.2, [255, 0, 0]), (0.6, [0, 255, 0]), (1.4, [0, 255, 0]), (1.86, [0, 255, 0]), (2.6, [0, 0, 255]), (3.2, [0, 0, 255])] {
+                let rgb = rgb_at(&path, t, 320, 180);
+                let at = |x: usize| [rgb[(90 * 320 + x) * 3], rgb[(90 * 320 + x) * 3 + 1], rgb[(90 * 320 + x) * 3 + 2]];
+                let near = |got: [u8; 3], want: [i32; 3]| got.iter().zip(want).all(|(got, want)| (i32::from(*got) - want).abs() <= 10);
+                assert!(near(at(80), want), "{format} at {t}: {:?}, not {want:?}", at(80));
+                assert!(near(at(240), [128; 3]), "{format} at {t}, where nothing of it is: {:?}", at(240));
+            }
+        }
+        // Far into longer ones, which ffmpeg goes to without reading all that is before, where it can.
+        let long = "nullsrc=s=320x180:r=5:d=12,format=rgba,geq=r='255*lt(T,4)':g='255*gte(T,4)*lt(T,8)':b='255*gte(T,8)':a='if(lt(X,160),255,0)'";
+        fs::create_dir_all(dir.join("long")).unwrap();
+        for (format, clear) in make_clear_files(&dir.join("long"), long).into_iter().filter(|(format, _)| *format != "image") {
+            let files: SourceFiles = [(0, &gray), (1, &clear)].into_iter().map(|(id, path)| (id, SourceFile { path: path.clone(), info: probe::probe(path).unwrap() })).collect();
+            let mut s = Sequence::new(Clip::of(0, "gray".into(), 6.0));
+            s.output = Output { preset: PresetId::Landscape, ..Output::default() };
+            s.settings.size = OutputSize::LongSide(320);
+            s.settings.rate = Rate::Quality(6);
+            s.settings.audio_codec = AudioCodec::None;
+            s.settings.frame_rate = FrameRate::Fixed(25.0);
+            s.settings.fades = (0.0, 0.0);
+            // From 7 s of it on; its frame at 7.6 s held for 0.6 s.
+            s.tracks.push(Track { id: 1, clips: vec![Clip { source_in: 7.0, source_out: 12.0, ..Clip::of(1, "clear".into(), 12.0) }], ..Track::default() });
+            assert!(s.freeze(ClipId { track: 1, index: 0 }, 0.6, 0.6), "{format}");
+            s.export = Span { start: 0.0, end: 4.0 };
+            let path = render_all(&files, &s, &dir.join("moments.mp4"));
+            for (t, want) in [(0.1, [0, 255, 0]), (0.9, [0, 255, 0]), (1.5, [0, 255, 0]), (1.7, [0, 0, 255]), (3.5, [0, 0, 255])] {
+                let rgb = rgb_at(&path, t, 320, 180);
+                let at = |x: usize| [rgb[(90 * 320 + x) * 3], rgb[(90 * 320 + x) * 3 + 1], rgb[(90 * 320 + x) * 3 + 2]];
+                let near = |got: [u8; 3], want: [i32; 3]| got.iter().zip(want).all(|(got, want)| (i32::from(*got) - want).abs() <= 10);
+                assert!(near(at(80), want), "{format}, 7 s in, at {t}: {:?}, not {want:?}", at(80));
+                assert!(near(at(240), [128; 3]), "{format}, 7 s in, at {t}, where nothing of it is: {:?}", at(240));
+            }
+        }
+        // A WebM with alpha and sound: the decoder its picture needs is no matter to the sound.
+        let encoders = tools::encoders();
+        if ["libvpx-vp9", "libopus"].iter().all(|name| encoders.iter().any(|known| known == name)) {
+            let clear = dir.join("sound.webm");
+            ffmpeg(&["-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-c:a", "libopus", "-shortest", clear.to_str().unwrap()]);
+            let info = probe::probe(&clear).unwrap();
+            assert!(info.transparent() && info.has_audio);
+            let files: SourceFiles = [(0, SourceFile { path: clear, info })].into();
+            let mut s = sequence(3.0);
+            s.settings.size = OutputSize::LongSide(320);
+            s.settings.fades = (0.0, 0.0);
+            let path = render_all(&files, &s, &dir.join("sound.mp4"));
+            assert!(sound_level(&path, 0.5, 2.5) > 0.02, "{}", sound_level(&path, 0.5, 2.5));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The edges of a transparent picture: no dark line where its transparent pixels are black.
+    #[test]
+    fn the_edge_of_a_transparent_picture_takes_no_colour_from_beside_it() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = temp_dir("edges");
+        let white = make_solid(&dir, "white.mp4", "0xffffff", 25, (640, 360), None);
+        let disc = dir.join("disc.png");
+        let picture = "nullsrc=s=1920x1080,format=rgba,geq=r='if(lt(hypot(X-960,Y-540),300),255,0)':g='if(lt(hypot(X-960,Y-540),300),255,0)':b='if(lt(hypot(X-960,Y-540),300),255,0)':a='if(lt(hypot(X-960,Y-540),300),255,0)'";
+        ffmpeg(&["-f", "lavfi", "-i", picture, "-frames:v", "1", disc.to_str().unwrap()]);
+        let files: SourceFiles = [(0, &white), (1, &disc)].into_iter().map(|(id, path)| (id, SourceFile { path: path.clone(), info: probe::probe(path).unwrap() })).collect();
+        for angle_deg in [0.0, 33.0] {
+            let mut s = Sequence::new(Clip::of(0, "white".into(), 1.0));
+            s.output = Output { preset: PresetId::Landscape, ..Output::default() };
+            s.settings.size = OutputSize::LongSide(640);
+            s.settings.rate = Rate::Quality(4);
+            s.settings.audio_codec = AudioCodec::None;
+            s.settings.frame_rate = FrameRate::Fixed(25.0);
+            s.settings.fades = (0.0, 0.0);
+            let mut top = Clip::image(1, "disc".into());
+            top.transform.angle_deg = angle_deg;
+            s.tracks.push(Track { id: 1, clips: vec![top], ..Track::default() });
+            s.export = Span { start: 0.0, end: 0.4 };
+            let path = render_all(&files, &s, &dir.join("edges.mp4"));
+            let darkest = rgb_at(&path, 0.2, 640, 360).into_iter().min().unwrap();
+            assert!(darkest >= 245, "white on white, turned by {angle_deg}: as dark as {darkest}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The mean colour of a frame, as red, green and blue.
     fn mean_color(path: &Path, t: f64, width: u32, height: u32) -> [f64; 3] {
         let rgb = rgb_at(path, t, width, height);
@@ -2808,6 +3216,47 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The preview's Output draws the very pixels Save frame saves, one frame or several in a row.
+    #[test]
+    fn the_preview_draws_what_save_frame_saves() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = temp_dir("preview_frames");
+        let source = make_source(&dir, 4);
+        let i = info(4.0);
+        let files = files(&source, &i);
+        // Cut to a vertical frame, larger, turned, half seen over black: every part of the graph.
+        let mut s = sequence(4.0);
+        s.output = Output { preset: PresetId::Vertical, ..Output::default() };
+        s.settings.size = OutputSize::LongSide(320);
+        s.settings.frame_rate = FrameRate::Fixed(25.0);
+        let id = crate::core::edit::ClipId { track: 0, index: 0 };
+        s.clip_mut(id).transform = Transform { cx: 0.4, cy: 0.5, zoom: 1.3, angle_deg: 12.0, ..Transform::default() };
+        s.clip_mut(id).opacity = 0.6;
+        let [px, py] = s.settings.pixels(s.output);
+        let saved = |time: f64| {
+            let png = dir.join(format!("frame {time}.png"));
+            let job = RenderJob::start(frame_task(&files, &s, time, &png).unwrap(), Arc::new(|| {}));
+            assert!(matches!(wait_for_end(&job), RenderStatus::Done { .. }));
+            rgb_at(&png, 0.0, px, py)
+        };
+        let drawn = |from: f64, count: usize| {
+            let (plan, size, rate) = preview_plan(&files, &s, from, count).unwrap();
+            assert_eq!((size, rate), ([px as usize, py as usize], 25.0));
+            let output = tools::command(tools::FFMPEG).args(&plan.args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.stdout.len(), count * size[0] * size[1] * 3);
+            output.stdout
+        };
+        assert_eq!(drawn(1.3, 1), saved(1.3));
+        let frames = drawn(1.0, 5);
+        let third = &frames[3 * (px * py * 3) as usize..][..(px * py * 3) as usize];
+        let difference = mean_difference(third, &saved(1.0 + 3.0 / 25.0));
+        assert!(difference < 0.5, "the fourth frame of five differs by {difference:.2}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// What is drawn for comparison is what gets rendered.
     #[test]
     fn a_variant_is_the_frame_shown_inside_the_main_one() {
@@ -2816,7 +3265,7 @@ mod tests {
         let mut s = sequence(10.0);
         s.output = Output { preset: PresetId::Vertical, ..Output::default() };
         let id = crate::core::edit::ClipId { track: 0, index: 0 };
-        s.clip_mut(id).transform = Transform { cx: 0.4, cy: 0.5, zoom: 1.5, angle_deg: 20.0, mirror: false, bars: false, anchor: Anchor::Frame };
+        s.clip_mut(id).transform = Transform { cx: 0.4, cy: 0.5, zoom: 1.5, angle_deg: 20.0, mirror: false, bars: false, anchor: Anchor::Frame, crop: Default::default() };
         let main = s.clip(id).transform;
         let [fw, fh] = main.size(w, h, s.output.outline());
 

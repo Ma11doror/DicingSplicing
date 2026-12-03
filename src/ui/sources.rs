@@ -12,7 +12,7 @@ use crate::media::probe::MediaInfo;
 use crate::media::timecode;
 use crate::media::waveform::Peaks;
 use crate::media::Notify;
-use crate::ui::picture::Picture;
+use crate::ui::picture::{Picture, Prepared};
 use crate::ui::{grip_dots, paint_arrow};
 use crate::ui::thumbnails::{Shown, Thumbnails};
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -55,6 +55,8 @@ const PICTURE_HEIGHT: f32 = 81.0;
 const TILE_TEXT_HEIGHT: f32 = 36.0;
 const TILE_GAP: f32 = 8.0;
 const PICTURE_BACKGROUND: Color32 = Color32::from_gray(18);
+/// The two grays of the checks behind a picture with transparent parts.
+const CHECK_COLORS: [Color32; 2] = [Color32::from_gray(62), Color32::from_gray(96)];
 const BADGE_BACKGROUND: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 170);
 const WAVE_COLOR: Color32 = Color32::from_rgb(110, 170, 210);
 /// The line under the picture that shows where in the video the pointer is.
@@ -94,6 +96,8 @@ pub struct SourceRow<'a> {
     pub uses: usize,
     /// The editor's frames of it, as far as they are prepared.
     pub cache: Option<&'a MediaCache>,
+    /// Its high frames, when the preview shows them, as far as they are prepared.
+    pub high: Option<&'a MediaCache>,
     /// Its sound, for a source of sound only.
     pub sound: Option<Arc<OnceLock<Peaks>>>,
     /// The parts of it that clips play, in its seconds: the viewer marks them.
@@ -318,14 +322,14 @@ fn viewer(ui: &mut egui::Ui, rows: &[SourceRow], panel: &mut SourcesPanel, heigh
         painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.5, SCRUB_COLOR));
     } else {
         if let Some(cache) = row.cache {
-            panel.viewer.picture.want(id, if image { 0.0 } else { position }, cache);
+            panel.viewer.picture.want(id, if image { 0.0 } else { position }, Prepared { low: cache, high: row.high });
         }
         // Until its own frame is there, the thumbnail's.
         let pixels = ui.ctx().pixels_per_point();
         let max = [(width * pixels).round() as u32, (picture_height * pixels).round() as u32];
         let frame = panel.viewer.picture.of(id).map(|texture| Shown { texture: texture.id(), size: texture.size_vec2() });
         match frame.or_else(|| panel.thumbnails.poster(id, &row.source.path, info, row.cache, max)) {
-            Some(shown) => paint_picture(&painter, rect, shown),
+            Some(shown) => paint_picture(&painter, rect, shown, info.is_some_and(MediaInfo::transparent)),
             None => {
                 let text = state_text(row).map_or_else(|| "No frame yet".to_owned(), |(text, _)| text);
                 painter.text(rect.center(), Align2::CENTER_CENTER, text, small.clone(), ui.visuals().weak_text_color());
@@ -454,10 +458,11 @@ fn source_row(ui: &mut egui::Ui, row: &SourceRow, changed: Option<SystemTime>, c
 fn details(row: &SourceRow, changed: Option<SystemTime>) -> Option<String> {
     let info = row.info?;
     let sound = if info.has_audio { "sound" } else { "no sound" };
+    let alpha = if info.transparent() { " with alpha" } else { "" };
     let mut details = if info.image {
-        format!("Image {}×{} · {}", info.width, info.height, placed(row.uses))
+        format!("Image {}×{}{alpha} · {}", info.width, info.height, placed(row.uses))
     } else if info.has_video() {
-        format!("{} · {}×{} · {sound} · {}", timecode::format(info.duration), info.width, info.height, placed(row.uses))
+        format!("{} · {}×{}{alpha} · {sound} · {}", timecode::format(info.duration), info.width, info.height, placed(row.uses))
     } else {
         format!("{} · sound only · {}", timecode::format(info.duration), placed(row.uses))
     };
@@ -562,7 +567,7 @@ fn paint_tile(ui: &mut egui::Ui, row: &SourceRow, panel: &mut SourcesPanel) {
     let shown = scrubbed.or_else(|| panel.thumbnails.poster(row.source.id, path, row.info, row.cache, max));
     let sound_only = row.info.is_some_and(|info| !info.has_video());
     match (shown, sound_only, &row.sound) {
-        (Some(shown), _, _) => paint_picture(&painter, picture, shown),
+        (Some(shown), _, _) => paint_picture(&painter, picture, shown, row.info.is_some_and(MediaInfo::transparent)),
         (None, true, Some(sound)) => {
             if let (Some(peaks), Some(info)) = (sound.get(), row.info) {
                 paint_sound(&painter, picture.shrink(4.0), peaks, info.duration);
@@ -626,11 +631,30 @@ fn one_line(ui: &egui::Ui, text: String, font: egui::FontId, color: Color32) -> 
     ui.fonts(|fonts| fonts.layout_job(job))
 }
 
-/// A picture in `area`, whole and in its own shape; what it doesn't fill stays dark.
-fn paint_picture(painter: &egui::Painter, area: Rect, shown: Shown) {
+/// A picture in `area`, whole and in its own shape; what it doesn't fill stays dark. Behind one with
+/// `transparent` parts are checks.
+fn paint_picture(painter: &egui::Painter, area: Rect, shown: Shown, transparent: bool) {
     let scale = (area.width() / shown.size.x).min(area.height() / shown.size.y);
     let rect = Rect::from_center_size(area.center(), shown.size * scale);
+    if transparent {
+        paint_checks(painter, rect);
+    }
     painter.image(shown.texture, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+}
+
+/// Squares of two grays all over `rect`: what is seen through a transparent picture.
+fn paint_checks(painter: &egui::Painter, rect: Rect) {
+    const SIDE: f32 = 8.0;
+    painter.rect_filled(rect, 0.0, CHECK_COLORS[0]);
+    let mut squares = egui::Mesh::default();
+    let count = |length: f32| (length / SIDE).ceil() as usize;
+    for row in 0..count(rect.height()) {
+        for column in (row % 2..count(rect.width())).step_by(2) {
+            let corner = rect.min + SIDE * vec2(column as f32, row as f32);
+            squares.add_colored_rect(Rect::from_min_size(corner, vec2(SIDE, SIDE)).intersect(rect), CHECK_COLORS[1]);
+        }
+    }
+    painter.add(egui::Shape::mesh(squares));
 }
 
 /// The graph of a whole sound file, for its thumbnail.

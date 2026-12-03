@@ -120,7 +120,8 @@ pub fn lut2(mode: Blend) -> Option<String> {
 
 /// A picture `compose` lays on the frame.
 pub struct Sheet<'a> {
-    /// Its pixels, opaque: a frame of its source as the preview has it, its colour done.
+    /// Its pixels, as much of each as shows: a frame of its source as the preview has it, its colour
+    /// done.
     pub image: &'a ColorImage,
     /// How large its source is, which its transform counts in.
     pub source: [f64; 2],
@@ -160,8 +161,8 @@ impl Mapping {
 }
 
 /// The pixel of `image` at the point `[u, v]` of it, from 0 to 1 across and down, between the four
-/// around it.
-fn sample(image: &ColorImage, u: f32, v: f32) -> [f32; 3] {
+/// around it: its colours as much as they show, and how much that is.
+fn sample(image: &ColorImage, u: f32, v: f32) -> [f32; 4] {
     let [iw, ih] = image.size;
     let x = (u * iw as f32 - 0.5).clamp(0.0, (iw - 1) as f32);
     let y = (v * ih as f32 - 0.5).clamp(0.0, (ih - 1) as f32);
@@ -170,7 +171,7 @@ fn sample(image: &ColorImage, u: f32, v: f32) -> [f32; 3] {
     let (fx, fy) = (x - x0 as f32, y - y0 as f32);
     let at = |x: usize, y: usize| image.pixels[y * iw + x].to_array();
     let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-    let mut out = [0.0; 3];
+    let mut out = [0.0; 4];
     for (k, value) in out.iter_mut().enumerate() {
         let top = f32::from(a[k]) + (f32::from(b[k]) - f32::from(a[k])) * fx;
         let low = f32::from(c[k]) + (f32::from(d[k]) - f32::from(c[k])) * fx;
@@ -182,6 +183,8 @@ fn sample(image: &ColorImage, u: f32, v: f32) -> [f32; 3] {
 /// Lays `sheet` on the rows of the frame from `first_row` on, `width` pixels each.
 fn lay(rows: &mut [Color32], first_row: usize, width: usize, sheet: &Sheet, map: &Mapping) {
     let [w, h] = sheet.source;
+    // What the crop leaves is all there is of the picture.
+    let [x0, y0, x1, y1] = sheet.transform.kept(w, h);
     let bars = sheet.transform.bars;
     let opacity = sheet.opacity.clamp(0.0, 1.0) as f32;
     let table = (!sheet.blend.is_normal()).then(|| table(sheet.blend));
@@ -191,20 +194,26 @@ fn lay(rows: &mut [Color32], first_row: usize, width: usize, sheet: &Sheet, map:
         for (x, pixel) in row.iter_mut().enumerate() {
             let [sx, sy] = [start[0] + map.across[0] * x as f64, start[1] + map.across[1] * x as f64];
             // How much of the pixel the picture covers, by how far it is inside its edges.
-            let edge = sx.min(w - sx).min(sy).min(h - sy) * map.reach;
+            let edge = (sx - x0).min(x1 - sx).min(sy - y0).min(y1 - sy) * map.reach;
             let cover = (edge + 0.5).clamp(0.0, 1.0) as f32;
-            // Bars: black around the picture, all of the frame as much as the opacity says.
-            let mask = if bars { opacity } else { cover * opacity };
+            let own = if cover > 0.0 { sample(sheet.image, (sx / w) as f32, (sy / h) as f32) } else { [0.0; 4] };
+            // How much of the pixel shows: what its edges leave of it, and its own alpha.
+            let shows = if own[3] >= 255.0 { cover } else { cover * own[3] / 255.0 };
+            // Bars: black around the picture and behind it, all of the frame as much as the opacity says.
+            let mask = if bars { opacity } else { shows * opacity };
             let mask = (mask * 255.0 + 0.5) as u8;
             if mask == 0 {
                 continue;
             }
-            let own = if cover > 0.0 { sample(sheet.image, (sx / w) as f32, (sy / h) as f32) } else { [0.0; 3] };
             let under = pixel.to_array();
             let mut out = [0u8; 3];
             for k in 0..3 {
-                // Laid on black where it covers the pixel only in part, as the bars have it.
-                let s = if bars { own[k] * cover } else { own[k] };
+                // As much of it as shows, laid on black, as the bars have it; else the colour itself.
+                let s = match (bars, own[3] >= 255.0) {
+                    (true, _) => own[k] * cover,
+                    (false, true) => own[k],
+                    (false, false) => (own[k] * 255.0 / own[3]).min(255.0),
+                };
                 let s = (s + 0.5) as u8;
                 let mixed = table.map_or(s, |table| table[usize::from(under[k]) << 8 | usize::from(s)]);
                 out[k] = merge(under[k], mixed, mask);
@@ -374,5 +383,11 @@ mod tests {
         // With bars, black around it, over all of what is under.
         let frame = compose(&[sheet(&base, full, 1.0, Blend::Normal), sheet(&gray, Transform { bars: true, ..corner }, 1.0, Blend::Normal)], outline, pixels, size);
         assert_eq!((at(&frame, 2, 2), at(&frame, 40, 20)), ([128, 128, 128, 255], [0, 0, 0, 255]));
+        // Its edge in the middle of a pixel: half of it there, and half of what is under it or of the bars.
+        let between = Transform { cx: corner.cx - 0.5 / 64.0 * 4.0, ..corner };
+        let frame = compose(&[sheet(&base, full, 1.0, Blend::Normal), sheet(&gray, between, 1.0, Blend::Normal)], outline, pixels, size);
+        assert_eq!((at(&frame, 15, 5), at(&frame, 16, 5), at(&frame, 17, 5)), ([128, 128, 128, 255], [96, 114, 164, 255], [68, 100, 200, 255]));
+        let frame = compose(&[sheet(&base, full, 1.0, Blend::Normal), sheet(&gray, Transform { bars: true, ..between }, 1.0, Blend::Normal)], outline, pixels, size);
+        assert_eq!((at(&frame, 15, 5), at(&frame, 16, 5), at(&frame, 17, 5)), ([128, 128, 128, 255], [64, 64, 64, 255], [0, 0, 0, 255]));
     }
 }

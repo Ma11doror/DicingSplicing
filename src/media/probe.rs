@@ -23,6 +23,43 @@ impl Rational {
     }
 }
 
+/// Whether parts of a picture are transparent, and what says which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Alpha {
+    /// All of it is opaque.
+    #[default]
+    None,
+    /// Its frames: they have an alpha channel, and ffmpeg's decoder gives it.
+    Frames,
+    /// A WebM keeps the alpha of VP8 and VP9 beside their frames, and of ffmpeg's decoders only
+    /// libvpx's give it.
+    Vp8,
+    Vp9,
+}
+
+impl Alpha {
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+
+    /// The decoder the picture has to be read with, where ffmpeg's own choice loses the alpha.
+    pub fn decoder(self) -> Option<&'static str> {
+        match self {
+            Self::None | Self::Frames => None,
+            Self::Vp8 => Some("libvpx"),
+            Self::Vp9 => Some("libvpx-vp9"),
+        }
+    }
+
+    /// What of it these `decoders` read: without the one it needs the video can still be read, opaque.
+    fn read_by(self, decoders: &[String]) -> Self {
+        match self.decoder() {
+            Some(needed) if !decoders.iter().any(|known| known == needed) => Self::None,
+            _ => self,
+        }
+    }
+}
+
 /// What a file is. A file of sound only has no size and no frame rate: 0 by 0 at 0 frames a second.
 /// An image has a size and no length: its duration is 0.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,17 +73,57 @@ pub struct MediaInfo {
     /// It is an image: one picture, with no length of its own.
     #[serde(default)]
     pub image: bool,
+    /// Whether parts of the picture are transparent. A video that can be is taken to be; an image is
+    /// looked at.
+    #[serde(default, skip_serializing_if = "Alpha::is_none")]
+    pub alpha: Alpha,
+    /// ffmpeg can't go to a moment of it: it is read from its start, as an animated WebP is, and a
+    /// WebM with alpha. There the alpha has key frames of its own, and none where its picture has one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_start: bool,
 }
 
 pub fn probe(path: &Path) -> Result<MediaInfo> {
-    let mut info = parse(&ffprobe(path, &["-show_format", "-show_streams"])?)?;
-    // A photo says how it is turned in its first frame, not in its stream: ffmpeg turns it when it
-    // decodes it all the same.
+    let mut info = parse_with(&ffprobe(path, &["-show_format", "-show_streams"])?, || length_of_packets(path))?;
     if info.image {
+        // A photo says how it is turned in its first frame, not in its stream: ffmpeg turns it when
+        // it decodes it all the same.
         let frames = ffprobe(path, &["-select_streams", "V:0", "-show_frames", "-read_intervals", "%+#1"])?;
         (info.width, info.height) = turned(info.width, info.height, first_frame_rotation(&frames));
+        // Many an image has an alpha channel and nothing transparent in it, as a screenshot.
+        if !info.alpha.is_none() && has_transparent_pixel(path) == Some(false) {
+            info.alpha = Alpha::None;
+        }
+    }
+    if info.alpha.decoder().is_some() {
+        info.alpha = info.alpha.read_by(&tools::decoders());
+        info.from_start |= info.alpha.decoder().is_some();
     }
     Ok(info)
+}
+
+/// How long the video is by its packets: an animated PNG or WebP says it nowhere else.
+fn length_of_packets(path: &Path) -> Option<f64> {
+    let json = ffprobe(path, &["-select_streams", "V:0", "-show_entries", "packet=pts_time,duration_time"]).ok()?;
+    let list: ProbePackets = serde_json::from_slice(&json).ok()?;
+    let number = |text: &Option<String>| text.as_deref().and_then(|text| text.parse::<f64>().ok());
+    list.packets.iter().filter_map(|packet| Some(number(&packet.pts_time)? + number(&packet.duration_time).unwrap_or(0.0))).reduce(f64::max).filter(|end| *end > 0.0)
+}
+
+/// Whether any pixel of the image is less than opaque; None if it can't be told.
+fn has_transparent_pixel(path: &Path) -> Option<bool> {
+    let output = tools::command(tools::FFMPEG)
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", "format=rgba,alphaextract", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+        .output()
+        .ok()?;
+    (output.status.success() && !output.stdout.is_empty()).then(|| output.stdout.iter().any(|&alpha| alpha < 255))
+}
+
+/// Whether frames of this pixel format have an alpha channel.
+fn has_alpha(pix_fmt: &str) -> bool {
+    ["rgba", "bgra", "argb", "abgr", "gbrap", "yuva", "ya8", "ya16", "yaf", "vuya", "ayuv", "uyva"].iter().any(|start| pix_fmt.starts_with(start))
 }
 
 /// What ffprobe tells about `path` with `args`, as JSON.
@@ -73,6 +150,8 @@ struct ProbeOutput {
 #[derive(Deserialize)]
 struct ProbeStream {
     codec_type: Option<String>,
+    codec_name: Option<String>,
+    pix_fmt: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     avg_frame_rate: Option<String>,
@@ -95,6 +174,8 @@ struct SideData {
 #[derive(Deserialize, Default)]
 struct Tags {
     rotate: Option<String>,
+    /// Says in a WebM that its video has an alpha channel.
+    alpha_mode: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -107,6 +188,18 @@ struct Disposition {
 struct ProbeFormat {
     format_name: Option<String>,
     duration: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProbePackets {
+    #[serde(default)]
+    packets: Vec<ProbePacket>,
+}
+
+#[derive(Deserialize)]
+struct ProbePacket {
+    pts_time: Option<String>,
+    duration_time: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -144,9 +237,25 @@ impl MediaInfo {
     pub fn has_video(&self) -> bool {
         self.width > 0 && self.height > 0
     }
+
+    /// Parts of its picture are transparent: what is under it shows there.
+    pub fn transparent(&self) -> bool {
+        !self.alpha.is_none()
+    }
+
+    /// What ffmpeg has to be told before it opens the file for its picture.
+    pub fn picture_options(&self) -> Vec<&'static str> {
+        self.alpha.decoder().map_or_else(Vec::new, |decoder| vec!["-c:v", decoder])
+    }
 }
 
+#[cfg(test)]
 fn parse(json: &[u8]) -> Result<MediaInfo> {
+    parse_with(json, || None)
+}
+
+/// What ffprobe's JSON says of a file; `packets` tells how long a video is that does not say it.
+fn parse_with(json: &[u8], packets: impl FnOnce() -> Option<f64>) -> Result<MediaInfo> {
     let probe: ProbeOutput = serde_json::from_slice(json).context("unexpected ffprobe output")?;
     let is = |s: &ProbeStream, kind: &str| s.codec_type.as_deref() == Some(kind);
     let has_audio = probe.streams.iter().any(|s| is(s, "audio"));
@@ -162,7 +271,7 @@ fn parse(json: &[u8]) -> Result<MediaInfo> {
             .and_then(|d| d.parse::<f64>().ok())
             .filter(|d| *d > 0.0)
             .context("can't determine the duration")?;
-        return Ok(MediaInfo { duration, width: 0, height: 0, fps: Rational { num: 0, den: 1 }, has_audio, image: false });
+        return Ok(MediaInfo { duration, width: 0, height: 0, fps: Rational { num: 0, den: 1 }, has_audio, image: false, alpha: Alpha::None, from_start: false });
     };
 
     let (w, h) = (
@@ -182,9 +291,18 @@ fn parse(json: &[u8]) -> Result<MediaInfo> {
     let format = probe.format.as_ref().and_then(|f| f.format_name.as_deref()).unwrap_or_default();
     let image = format == "image2" || format.ends_with("_pipe") || (format == "gif" && video.nb_frames.as_deref() == Some("1"));
     let rate = [&video.avg_frame_rate, &video.r_frame_rate].into_iter().find_map(|r| r.as_deref().and_then(Rational::parse));
+    let pix_fmt = video.pix_fmt.as_deref().unwrap_or_default();
+    let beside = video.tags.alpha_mode.as_deref() == Some("1");
+    let alpha = match video.codec_name.as_deref() {
+        // The colours of an image's palette may be transparent.
+        _ if has_alpha(pix_fmt) || (image && pix_fmt == "pal8") => Alpha::Frames,
+        Some("vp8") if beside => Alpha::Vp8,
+        Some("vp9") if beside => Alpha::Vp9,
+        _ => Alpha::None,
+    };
     if image {
         let fps = rate.unwrap_or(Rational { num: 25, den: 1 });
-        return Ok(MediaInfo { duration: 0.0, width, height, fps, has_audio: false, image: true });
+        return Ok(MediaInfo { duration: 0.0, width, height, fps, has_audio: false, image: true, alpha, from_start: false });
     }
 
     let fps = rate.context("can't determine the frame rate")?;
@@ -195,9 +313,10 @@ fn parse(json: &[u8]) -> Result<MediaInfo> {
         .or(video.duration.as_deref())
         .and_then(|d| d.parse::<f64>().ok())
         .filter(|d| *d > 0.0)
+        .or_else(packets)
         .context("can't determine the duration")?;
 
-    Ok(MediaInfo { duration, width, height, fps, has_audio, image: false })
+    Ok(MediaInfo { duration, width, height, fps, has_audio, image: false, alpha, from_start: format == "webp_anim" })
 }
 
 #[cfg(test)]
@@ -284,6 +403,88 @@ mod tests {
         assert!(still.image && still.duration == 0.0, "a GIF of one frame is an image");
         let animated = parse(gif("20", "2.000000").as_bytes()).unwrap();
         assert!(!animated.image && animated.duration == 2.0, "an animated GIF is a video");
+    }
+
+    /// Real files, made by ffmpeg: which of them are transparent, and what reads them so.
+    #[test]
+    fn transparent_files_are_told_from_opaque_ones() {
+        if tools::check(tools::FFMPEG).is_err() || tools::check(tools::FFPROBE).is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("dicing_splicing_alpha_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Half of it red, half of it nothing; the same size all red.
+        let clear = "color=red:s=64x32:r=10:d=1,format=rgba,drawbox=x=32:y=0:w=32:h=32:color=black@0:t=fill:replace=1";
+        let solid = "color=red:s=64x32:r=10:d=1,format=rgba";
+        let cases: &[(&str, &str, &[&str], Alpha)] = &[
+            ("clear.png", clear, &["-frames:v", "1"], Alpha::Frames),
+            ("solid.png", solid, &["-frames:v", "1", "-pix_fmt", "rgba"], Alpha::None),
+            ("plain.png", solid, &["-frames:v", "1", "-pix_fmt", "rgb24"], Alpha::None),
+            ("photo.jpg", solid, &["-frames:v", "1"], Alpha::None),
+            ("png.mov", clear, &["-c:v", "png", "-pix_fmt", "rgba"], Alpha::Frames),
+            ("animation.mov", clear, &["-c:v", "qtrle", "-pix_fmt", "argb"], Alpha::Frames),
+            ("prores4444.mov", clear, &["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"], Alpha::Frames),
+            ("prores422.mov", solid, &["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"], Alpha::None),
+            ("clear.apng", clear, &["-f", "apng", "-pix_fmt", "rgba"], Alpha::Frames),
+            ("video.mp4", solid, &["-c:v", "libx264", "-pix_fmt", "yuv420p"], Alpha::None),
+            ("vp8.webm", clear, &["-c:v", "libvpx", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0"], Alpha::Vp8),
+            ("vp9.webm", clear, &["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p"], Alpha::Vp9),
+            ("opaque.webm", solid, &["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p"], Alpha::None),
+        ];
+        let encoders = tools::encoders();
+        let decoders = tools::decoders();
+        for (name, picture, args, alpha) in cases {
+            if let Some(i) = args.iter().position(|arg| *arg == "-c:v") {
+                if !encoders.iter().any(|known| known == args[i + 1]) {
+                    eprintln!("no {} in this ffmpeg, skipping {name}", args[i + 1]);
+                    continue;
+                }
+            }
+            let path = dir.join(name);
+            let status = tools::command(tools::FFMPEG).args(["-v", "error", "-y", "-f", "lavfi", "-i", picture]).args(*args).arg(&path).status().unwrap();
+            assert!(status.success(), "{name} was not made");
+            let info = probe(&path).unwrap();
+            let want = alpha.read_by(&decoders);
+            assert_eq!(info.alpha, want, "{name}");
+            assert_eq!(info.from_start, want.decoder().is_some(), "{name}");
+            // An animated PNG does not say how long it is: its packets do.
+            assert!(info.image || (info.duration - 1.0).abs() < 0.15, "{name} is {} s long", info.duration);
+            assert_eq!(info.transparent(), want != Alpha::None, "{name}");
+        }
+        // A palette with a transparent colour, as a small PNG has it.
+        let palette = dir.join("palette.png");
+        let status = tools::command(tools::FFMPEG)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(dir.join("clear.png"))
+            .args(["-vf", "split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse", "-frames:v", "1", "-pix_fmt", "pal8"])
+            .arg(&palette)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(probe(&palette).unwrap().alpha, Alpha::Frames, "a transparent colour of the palette");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_the_decoder_for_its_alpha_a_video_is_opaque() {
+        let decoders = ["vp9", "libvpx-vp9", "png"].map(str::to_owned);
+        assert_eq!(Alpha::Vp9.read_by(&decoders), Alpha::Vp9);
+        assert_eq!(Alpha::Vp8.read_by(&decoders), Alpha::None);
+        // Any decoder gives the alpha that is in the frames.
+        assert_eq!(Alpha::Frames.read_by(&[]), Alpha::Frames);
+        assert_eq!(Alpha::None.read_by(&[]), Alpha::None);
+    }
+
+    #[test]
+    fn what_was_written_before_transparency_reads_as_opaque() {
+        let old = r#"{"duration": 2.0, "width": 64, "height": 32, "fps": {"num": 25, "den": 1}, "has_audio": false, "image": false}"#;
+        let info: MediaInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(info.alpha, Alpha::None);
+        // And an opaque source's is written as it was, so that frames prepared before stay good.
+        assert!(!serde_json::to_string(&info).unwrap().contains("alpha"));
+        assert_eq!(info.picture_options(), Vec::<&str>::new());
+        assert_eq!(MediaInfo { alpha: Alpha::Vp9, ..info }.picture_options(), ["-c:v", "libvpx-vp9"]);
     }
 
     #[test]

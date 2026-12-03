@@ -5,9 +5,10 @@
 
 use crate::core::edit::SourceId;
 use crate::core::tools;
-use crate::media::cache::MediaCache;
-use crate::media::probe::MediaInfo;
-use crate::media::{Notify, OVER_BLACK};
+use crate::media::cache::{FrameFormat, MediaCache};
+use crate::media::frames;
+use crate::media::probe::{MediaInfo, Rational};
+use crate::media::Notify;
 use egui::{ColorImage, TextureHandle, TextureId, TextureOptions, Vec2};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -37,10 +38,9 @@ impl Shown {
 #[derive(Debug, Clone, PartialEq)]
 enum Origin {
     /// The bytes of a frame in the editor's cache of the source.
-    Cache { frames: PathBuf, offset: u64, len: u32 },
-    /// ffmpeg takes the frame at `at` seconds from the file itself; of an `image`, its picture, with
-    /// what is transparent in it black.
-    Ffmpeg { file: PathBuf, at: f64, image: bool },
+    Cache { frames: PathBuf, offset: u64, len: u32, format: FrameFormat },
+    /// ffmpeg takes the frame at `at` seconds from the file itself; of an image, its picture.
+    Ffmpeg { file: PathBuf, at: f64, info: MediaInfo },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -156,7 +156,7 @@ impl Thumbnails {
         let info = info.filter(|info| info.has_video())?;
         let origin = cache
             .and_then(|cache| cached(cache, poster_frame(cache)))
-            .unwrap_or_else(|| Origin::Ffmpeg { file: path.to_owned(), at: info.duration * POSTER_AT, image: info.image });
+            .unwrap_or_else(|| Origin::Ffmpeg { file: path.to_owned(), at: info.duration * POSTER_AT, info: info.clone() });
         self.posters.insert(id, Poster::Asked(path.to_owned()));
         let job = Job { id, path: path.to_owned(), what: What::Poster, origin, max };
         self.shared.queue.lock().unwrap().posters.push_back(job);
@@ -218,7 +218,7 @@ fn frame_at(fraction: f32, count: usize) -> usize {
 /// Where the cache keeps this frame, if it has it yet.
 fn cached(cache: &MediaCache, frame: usize) -> Option<Origin> {
     let (offset, len) = cache.frames.get(frame)?;
-    Some(Origin::Cache { frames: cache.frames_path(), offset, len })
+    Some(Origin::Cache { frames: cache.frames_path(), offset, len, format: cache.format })
 }
 
 fn work(shared: &Shared, notify: &Notify) {
@@ -243,13 +243,27 @@ fn work(shared: &Shared, notify: &Notify) {
 
 /// The picture, scaled down to fit in `max`.
 fn make(origin: &Origin, max: [u32; 2]) -> Result<ColorImage, String> {
-    let jpeg = match origin {
-        Origin::Cache { frames, offset, len } => read_at(frames, *offset, *len).map_err(|error| format!("can't read {}: {error}", frames.display()))?,
-        Origin::Ffmpeg { file, at, image } => grab(file, *at, *image, max)?,
+    let (jpeg, format) = match origin {
+        Origin::Cache { frames, offset, len, format } => (read_at(frames, *offset, *len).map_err(|error| format!("can't read {}: {error}", frames.display()))?, *format),
+        Origin::Ffmpeg { file, at, info } => {
+            let format = FrameFormat::fitting(info, max);
+            (grab(file, *at, info, &format)?, format)
+        }
     };
-    let picture = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).map_err(|error| error.to_string())?;
-    let small = picture.thumbnail(max[0].max(1), max[1].max(1)).to_rgba8();
-    Ok(ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw()))
+    let picture = frames::decode(&jpeg, &format).ok_or("it is no frame that can be read")?;
+    Ok(fitted(&picture, max))
+}
+
+/// The picture, scaled to fit in `max`.
+fn fitted(picture: &ColorImage, max: [u32; 2]) -> ColorImage {
+    let [w, h] = picture.size.map(|side| side as f64);
+    let scale = (f64::from(max[0].max(1)) / w).min(f64::from(max[1].max(1)) / h);
+    let [width, height] = [w, h].map(|side| ((side * scale).round() as u32).max(1));
+    // Its colours are as much as they show, so they mix with those beside them as they are.
+    let raw: Vec<u8> = picture.pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
+    let Some(whole) = image::RgbaImage::from_raw(picture.size[0] as u32, picture.size[1] as u32, raw) else { return picture.clone() };
+    let small = image::imageops::thumbnail(&whole, width, height);
+    ColorImage::from_rgba_premultiplied([width as usize, height as usize], small.as_raw())
 }
 
 fn read_at(path: &Path, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
@@ -260,14 +274,23 @@ fn read_at(path: &Path, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// One frame of the file, as a JPEG that fits in `max`; of an `image`, its picture over black.
-fn grab(file: &Path, at: f64, image: bool, max: [u32; 2]) -> Result<Vec<u8>, String> {
-    let flat = if image { format!("{OVER_BLACK},") } else { String::new() };
-    let scale = format!("{flat}scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2", max[0].max(2), max[1].max(2));
-    let output = tools::command(tools::FFMPEG)
-        .args(["-v", "error", "-ss", &format!("{:.3}", at.max(0.0)), "-i"])
+/// One frame of the file, as a JPEG of `format`.
+fn grab(file: &Path, at: f64, info: &MediaInfo, format: &FrameFormat) -> Result<Vec<u8>, String> {
+    let mut command = tools::command(tools::FFMPEG);
+    command.args(["-v", "error"]);
+    let mut filters = format.filters();
+    if info.from_start {
+        // ffmpeg can't go to a moment of the file: it reads up to the frame seen then.
+        let Rational { num, den } = format.fps;
+        filters = format!("fps={num}/{den}:start_time=0,trim=start_frame={},{filters}", (at.max(0.0) * format.fps.as_f64()) as u64);
+    } else {
+        command.args(["-ss", &format!("{:.3}", at.max(0.0))]);
+    }
+    let output = command
+        .args(info.picture_options())
+        .arg("-i")
         .arg(file)
-        .args(["-frames:v", "1", "-vf", &scale, "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "-"])
+        .args(["-frames:v", "1", "-vf", &filters, "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "-"])
         .output()
         .map_err(|error| format!("ffmpeg doesn't start: {error}"))?;
     if !output.status.success() || output.stdout.is_empty() {
@@ -300,6 +323,43 @@ mod tests {
         bytes
     }
 
+    /// Before the cache of it is there, ffmpeg takes the picture of a transparent file with its alpha.
+    #[test]
+    fn a_transparent_picture_taken_by_ffmpeg_stays_so() {
+        if tools::check(tools::FFMPEG).is_err() || tools::check(tools::FFPROBE).is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("dicing_splicing_clear_poster_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clear.png");
+        let picture = "color=red:s=640x360,format=rgba,drawbox=x=320:y=0:w=320:h=360:color=black@0:t=fill:replace=1";
+        let status = tools::command(tools::FFMPEG).args(["-v", "error", "-f", "lavfi", "-i", picture, "-frames:v", "1"]).arg(&file).status().unwrap();
+        assert!(status.success());
+        let info = crate::media::probe::probe(&file).unwrap();
+        let image = make(&Origin::Ffmpeg { file, at: 0.0, info }, [160, 120]).unwrap();
+        assert_eq!(image.size, [160, 90]);
+        let [r, g, b, a] = image.pixels[45 * 160 + 40].to_array();
+        assert!(r > 245 && g < 12 && b < 12 && a == 255, "{r} {g} {b} {a}");
+        assert_eq!(image.pixels[45 * 160 + 120].to_array(), [0, 0, 0, 0]);
+        // ffmpeg can't go to a moment of an animated WebP: two seconds of red, then blue.
+        if tools::encoders().iter().any(|name| name == "libwebp_anim") && tools::decoders().iter().any(|name| name == "webp_anim") {
+            let file = dir.join("clear.webp");
+            let picture = "nullsrc=s=64x36:r=5:d=8,format=rgba,geq=r='255*lt(T,2)':g=0:b='255*gte(T,2)':a='if(lt(X,32),255,0)'";
+            let status = tools::command(tools::FFMPEG).args(["-v", "error", "-f", "lavfi", "-i", picture, "-c:v", "libwebp_anim", "-lossless", "1"]).arg(&file).status().unwrap();
+            assert!(status.success());
+            let info = crate::media::probe::probe(&file).unwrap();
+            assert!(info.from_start && info.transparent());
+            for (at, want) in [(0.5, [255, 0, 0]), (1.5, [255, 0, 0]), (2.5, [0, 0, 255]), (7.5, [0, 0, 255])] {
+                let image = make(&Origin::Ffmpeg { file: file.clone(), at, info: info.clone() }, [64, 36]).unwrap();
+                let [r, g, b, a] = image.pixels[18 * 64 + 16].to_array();
+                assert!([r, g, b].iter().zip(want).all(|(got, want): (&u8, u8)| got.abs_diff(want) <= 10) && a == 255, "at {at}: {r} {g} {b} {a}");
+                assert_eq!(image.pixels[18 * 64 + 48].to_array(), [0, 0, 0, 0], "at {at}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_frame_of_the_cache_is_read_from_its_place_and_scaled_down() {
         let dir = std::env::temp_dir().join(format!("dicing_splicing_thumbnails_{}", std::process::id()));
@@ -308,13 +368,14 @@ mod tests {
         let frames = dir.join("frames.mjpeg");
         std::fs::write(&frames, [first.as_slice(), second.as_slice()].concat()).unwrap();
 
-        let origin = Origin::Cache { frames: frames.clone(), offset: first.len() as u64, len: second.len() as u32 };
+        let format = FrameFormat { fps: crate::media::probe::Rational { num: 25, den: 1 }, width: 960, height: 540, alpha: false };
+        let origin = Origin::Cache { frames: frames.clone(), offset: first.len() as u64, len: second.len() as u32, format };
         let image = make(&origin, [288, 162]).unwrap();
         assert_eq!(image.size, [288, 162], "it keeps its shape and fits");
-        let tall = Origin::Cache { frames: frames.clone(), offset: 0, len: first.len() as u32 };
+        let tall = Origin::Cache { frames: frames.clone(), offset: 0, len: first.len() as u32, format };
         assert_eq!(make(&tall, [32, 32]).unwrap().size, [32, 18]);
 
-        let past_the_end = Origin::Cache { frames, offset: 1 << 30, len: 10 };
+        let past_the_end = Origin::Cache { frames, offset: 1 << 30, len: 10, format };
         assert!(make(&past_the_end, [288, 162]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

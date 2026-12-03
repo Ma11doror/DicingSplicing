@@ -12,10 +12,11 @@ Windows may say it protected your PC: the program is not signed. Choose "More in
 "Run anyway".
 
 A project is one file, NAME.dspr, wherever you save it, and it saves itself as you work. The
-frames the editor prepares for playback are in %LOCALAPPDATA%\DicingSplicing\cache, and the
-videos downloaded by link in Videos\DicingSplicing: Settings shows both, and how much space the
-frames take. A double click on a .dspr file opens it in the editor, which tells Windows so itself
-for your account; Settings, Project files, can do it again.
+frames the editor prepares for playback, and the larger ones of Preview Quality High, are in
+%LOCALAPPDATA%\DicingSplicing\cache, and the videos downloaded by link in Videos\DicingSplicing:
+Settings shows both, and how much space the frames take. A double click on a .dspr file opens it
+in the editor, which tells Windows so itself for your account; Settings, Project files, can do it
+again.
 
 Press F1 in the editor for the list of keys.
 

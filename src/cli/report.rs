@@ -45,6 +45,9 @@ pub struct Line {
     pub opacity: f64,
     /// How its picture mixes with what is under it: Normal lays it over. Set in the editor.
     pub blend: Blend,
+    /// How much is cut off the left, top, right and bottom of its picture, as fractions of its width
+    /// and height, the sides as they are seen. Set in the editor.
+    pub crop: [f64; 4],
 }
 
 /// What `show` tells, and every command after a change.
@@ -84,6 +87,7 @@ pub fn summary(project: &Project) -> Summary {
                     anchor: (!clip.transform.anchor.is_frame()).then(|| clip.transform.anchor.name()),
                     opacity: clip.own_opacity(),
                     blend: clip.blend,
+                    crop: clip.transform.crop.seen(clip.transform.mirror),
                 })
                 .collect()
         })
@@ -98,6 +102,12 @@ pub fn summary(project: &Project) -> Summary {
         export: sequence.export,
         warnings: warnings(sequence, track),
     }
+}
+
+/// A part of a side as people write it: 25%, 12.5%.
+fn percent(part: f64) -> String {
+    let value = format!("{:.1}", part * 100.0);
+    format!("{}%", value.strip_suffix(".0").unwrap_or(&value))
 }
 
 /// What may not be meant: black between the clips of Video 1, an export range that leaves clips out
@@ -156,6 +166,15 @@ impl Summary {
                 if !line.blend.is_normal() {
                     bars += &format!(", blend mode {}", line.blend.name());
                 }
+                let cut: Vec<String> = ["left", "top", "right", "bottom"]
+                    .iter()
+                    .zip(line.crop)
+                    .filter(|(_, part)| *part > 0.0)
+                    .map(|(side, part)| format!("{} {side}", percent(part)))
+                    .collect();
+                if !cut.is_empty() {
+                    bars += &format!(", cropped {}", cut.join(", "));
+                }
                 let plays = match (line.still, line.image) {
                     (true, true) => format!("{file}, an image"),
                     (true, false) => format!("{file}, its frame at {} held", format(line.from)),
@@ -187,6 +206,7 @@ impl Summary {
                     "number": line.number, "name": line.name, "start": line.start, "length": line.length, "file": line.file, "from": line.from, "to": line.to,
                     "speed": line.speed, "slow_motion": slow_motion, "holds": holds, "still": line.still, "image": line.image, "bars": line.bars,
                     "anchor": line.anchor.map(str::to_lowercase), "opacity": line.opacity, "blend_mode": line.blend.name().to_lowercase(),
+                    "crop": {"left": line.crop[0], "top": line.crop[1], "right": line.crop[2], "bottom": line.crop[3]},
                 })
             })
             .collect();
@@ -292,6 +312,24 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn a_cropped_clip_says_how_as_the_editor_shows_it() {
+        use crate::media::geometry::Crop;
+        let mut project = lesson();
+        let transform = &mut project.sequence.tracks[0].clips[0].transform;
+        transform.crop = Crop { left: 0.25, top: 0.1, right: 0.0, bottom: 0.125 };
+        let summary = summary(&project);
+        assert!(summary.text().contains("intro.mp4 00:00.00 to 00:12.50, cropped 25% left, 10% top, 12.5% bottom
+"), "{}", summary.text());
+        let crop = &summary.json()["clips"][0]["crop"];
+        assert_eq!((crop["left"].as_f64(), crop["right"].as_f64(), crop["bottom"].as_f64()), (Some(0.25), Some(0.0), Some(0.125)));
+        assert_eq!(summary.json()["clips"][1]["crop"]["left"].as_f64(), Some(0.0));
+        // Mirrored, its left is what was cut off the right of the recording.
+        project.sequence.tracks[0].clips[0].transform.mirror = true;
+        assert!(super::summary(&project).text().contains(", cropped 10% top, 25% right, 12.5% bottom
+"));
     }
 
     #[test]

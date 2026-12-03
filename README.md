@@ -33,7 +33,11 @@ yt-dlp come along in the same folder.
   its sound, the parts already on the timeline marked under it; Space plays it there.
 - Images too: PNG, JPEG, WebP, BMP, TIFF, or a GIF of one frame. An image lasts 5 s on the timeline;
   its **Length** in the Clip panel makes it longer or shorter, and the clips after it on its track
-  move along. Photos stand the way they were taken, and what is transparent is black.
+  move along. Photos stand the way they were taken.
+- Transparency: where a picture with an alpha channel is transparent, the clips under it show, or
+  black, in the preview as in the file. PNG and WebP images, MOV (ProRes 4444, PNG, Animation), WebM
+  (VP8, VP9), animated PNG and WebP. The list of sources shows them on checks, with the words "with
+  alpha". The alpha is taken to be straight, as PNG has it.
 - Move clips along and between tracks, trim them by their edges, cut them with the Blade or at the
   playhead, duplicate, copy and paste, delete with or without closing the gap. Undo and redo
   everything.
@@ -65,10 +69,22 @@ Step by step, with pictures: [Working with sound](#working-with-sound).
   clip's picture right there, with snapping; what of it is past the frame shows faint. Mirror it,
   fill the frame or leave black bars. Zoom the preview in to place things exactly. Thirds, center
   and safe-area guides.
+- **Preview Quality**, under the preview at the right, each project its own. **Low** shows the
+  frames prepared for playback, 540 pixels on the shorter side: the smoothest, and the least room on
+  the disk. **High** prepares larger ones in the background, up to 1080, for the videos on the
+  timeline: the same size on the screen, sharper, about four times the room. **Output** shows each
+  frame as the export makes it, from the original videos at the output's size, drawn again a moment
+  after each change. Where the computer can't draw it as fast as it plays, playback goes slower,
+  every frame still shown, without sound, and the preview says how fast it goes.
 - Lay pictures over each other: a clip smaller than the frame lies anywhere on it, partly past its
   edges too, over the clips on the tracks under it. Drag it and its corners in the preview, or type
   its place, Scale and Size; its anchor keeps it at its corner or edge in other formats, and it
   grows from there.
+- Crop a clip's picture: **Crop** in the Clip panel cuts pixels off its left, top, right and bottom.
+  What is left stays where it was, and the clips under it show where it is cut, or black with
+  bars. Fit, Fill and Center go by what is left: crop away black borders or a logo, then Fill.
+- A value of the Clip panel that is not what it starts as has an arrow going round at the right of
+  its row: a click puts that value back, and only that one.
 - Opacity and blend modes, in the Clip panel: how much of a clip's picture shows, and how it mixes
   with the tracks under it. Normal, Darken, Multiply, Color burn, Lighten, Screen, Color dodge, Add,
   Overlay, Soft light, Hard light, Difference and Exclusion, as in Premiere and Photoshop: Screen
@@ -253,8 +269,9 @@ choice. Keep the file to yourself: the token gives full control of the bot. It i
   what opens them; if another program or another copy of the editor took them over, **Associate**
   gives them back to this one.
 - Videos downloaded by link: `Videos\DicingSplicing`, a folder for each plugin. Frames prepared
-  for playback: `%LOCALAPPDATA%\DicingSplicing\cache`. Settings shows both and can change them;
-  **Clear** there deletes the frames, which are made again when a video needs them.
+  for playback: `%LOCALAPPDATA%\DicingSplicing\cache`, the larger ones of Preview Quality High beside
+  them. Settings shows both and can change them; **Clear** there deletes the frames, both kinds,
+  which are made again when a video needs them.
 - A project made by an older version, `project.json` in its projects folder, opens as it is:
   choose its `project.json` in **Open a project…**, or drop its folder on the window. The downloads
   and frames of that projects folder stay there and are used from there.

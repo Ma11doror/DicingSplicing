@@ -86,12 +86,21 @@ pub fn check(program: &str) -> Result<String> {
 
 /// The encoders of the installed ffmpeg: builds differ. Empty if it can't be asked.
 pub fn encoders() -> Vec<String> {
-    let output = command(FFMPEG).args(["-hide_banner", "-encoders"]).output();
-    output.map_or_else(|_| Vec::new(), |output| parse_encoders(&String::from_utf8_lossy(&output.stdout)))
+    codecs("-encoders")
+}
+
+/// Its decoders, the same way.
+pub fn decoders() -> Vec<String> {
+    codecs("-decoders")
+}
+
+fn codecs(list: &str) -> Vec<String> {
+    let output = command(FFMPEG).args(["-hide_banner", list]).output();
+    output.map_or_else(|_| Vec::new(), |output| parse_codecs(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// After a legend that ends with a line of dashes, each line is ` V....D name  description`.
-fn parse_encoders(text: &str) -> Vec<String> {
+fn parse_codecs(text: &str) -> Vec<String> {
     let lines = text.lines().skip_while(|line| !line.trim_start().starts_with("---")).skip(1);
     lines.filter_map(|line| line.split_whitespace().nth(1)).map(str::to_owned).collect()
 }
@@ -178,8 +187,8 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_encoders_after_the_legend() {
+    fn finds_the_codecs_after_the_legend() {
         let text = "Encoders:\n V..... = Video\n A..... = Audio\n ------\n V....D libx264              H.264\n A....D aac                  AAC\n";
-        assert_eq!(parse_encoders(text), ["libx264", "aac"]);
+        assert_eq!(parse_codecs(text), ["libx264", "aac"]);
     }
 }

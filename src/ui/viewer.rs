@@ -5,11 +5,13 @@
 
 use crate::core::edit::Blend;
 use crate::core::preset::{self, SafeZone};
+use crate::core::project::PreviewQuality;
 use crate::media::blend;
 use crate::media::geometry::{self, Mask, Outline, Placement, Transform, MAX_ASPECT, MIN_ASPECT};
 use crate::ui::flash;
+use crate::ui::picture::FRAME_TEXTURE;
 use egui::epaint::Vertex;
-use egui::{pos2, vec2, Align2, Color32, ColorImage, CursorIcon, FontId, Mesh, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, Vec2};
+use egui::{pos2, vec2, Align2, Color32, ColorImage, CursorIcon, FontId, Mesh, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Vec2};
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +19,11 @@ use std::time::Duration;
 /// Behind the frame, where the result is not.
 pub const BACKGROUND: Color32 = Color32::from_gray(16);
 /// The pictures put together on the processor are at most this many pixels on the frame's shorter
-/// side: as many as the frames the editor decodes have.
-const COMPOSED_SHORT_SIDE: f64 = 540.0;
+/// side: as many as the frames the editor decodes have, the low ones and the high ones.
+const COMPOSED_LOW_SHORT_SIDE: f64 = 540.0;
+const COMPOSED_HIGH_SHORT_SIDE: f64 = 1080.0;
+/// What is said over the preview when it can't show all there is to see.
+const NOTICE_COLOR: Color32 = Color32::from_rgb(255, 196, 80);
 /// Room around what the view fits: for the arrows that turn the picture.
 const MARGIN: f32 = 34.0;
 const ARROW_RADIUS: f32 = 11.0;
@@ -99,7 +104,7 @@ impl MenuItem {
             Self::Fit => "The whole picture in the frame: around it the clips under this one show, or black",
             Self::Fill => "The picture covers the whole frame, turned as it is",
             Self::Bars => "Black around the picture: the clips under this one are hidden there",
-            Self::Reset => "Back to the start: covering the frame, centered, no turn, no mirror, no bars",
+            Self::Reset => "Back to the start: covering the frame, centered, no turn, no mirror, no bars. A crop stays",
         }
     }
 
@@ -110,7 +115,7 @@ impl MenuItem {
             Self::Fit => (t.showing_whole_picture(w, h, outline), false),
             Self::Fill => (t.filling_frame(w, h, outline), false),
             Self::Bars => (Transform { bars: !t.bars, ..t }, true),
-            Self::Reset => (Transform::default(), false),
+            Self::Reset => (t.reset(w, h, outline), false),
         }
     }
 }
@@ -242,6 +247,50 @@ pub struct Scene<'a> {
     pub caption: &'a str,
     /// In the middle of the frame, when there is nothing to see and why.
     pub empty: Option<&'a str>,
+    /// How sharp the preview is: the switch under it shows it, and a frame put together on the
+    /// processor is as sharp.
+    pub quality: PreviewQuality,
+    /// What Output shows.
+    pub output: OutputView<'a>,
+}
+
+/// What the preview shows in Output: the result's own frame, as the export makes it, in the frame
+/// instead of the pictures, and what is said about it.
+#[derive(Default)]
+pub struct OutputView<'a> {
+    pub frame: Option<&'a TextureHandle>,
+    /// A frame is being drawn: the one shown is older, or none of Output's.
+    pub rendering: bool,
+    /// Over the preview, when playback can't keep up.
+    pub notice: Option<&'a str>,
+}
+
+impl PreviewQuality {
+    const ALL: [Self; 3] = [Self::Low, Self::High, Self::Output];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::High => "High",
+            Self::Output => "Output",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Low => "Preview Quality Low: the frames prepared for the editor, 540 pixels on the shorter side. The smoothest playback, and the least room on the disk",
+            Self::High => "Preview Quality High: larger frames, up to 1080 pixels on the shorter side, prepared in the background for the videos on the timeline. Sharper at the same size on the screen; about four times the room on the disk, and playback asks more of the computer. Until a frame is ready, the low one shows",
+            Self::Output => "Preview Quality Output: each frame as the export makes it, from the sources, at the output's size. Drawn anew after a change; where playback can't keep up, it goes slower, without sound",
+        }
+    }
+
+    /// How many pixels a frame put together on the processor has on its shorter side at most.
+    fn composed_short_side(self) -> f64 {
+        match self {
+            Self::Low => COMPOSED_LOW_SHORT_SIDE,
+            Self::High | Self::Output => COMPOSED_HIGH_SHORT_SIDE,
+        }
+    }
 }
 
 /// What the plain wheel does over the preview. Ctrl+wheel and a pinch zoom the view either way.
@@ -283,6 +332,8 @@ pub struct CanvasChange {
     pub aspect: Option<f64>,
     /// A gesture began: playback stops for it.
     pub began: bool,
+    /// The switch under the preview was set to this.
+    pub quality: Option<PreviewQuality>,
 }
 
 /// How the view looks at the result: screen pixels per pixel of the result, and the point of the
@@ -411,13 +462,16 @@ impl Board {
         }
     }
 
-    /// Whether `p` is on the layer's picture; one with bars has all of the frame too.
+    /// Whether `p` is on the layer's picture, what the crop leaves of it; one with bars has all of the
+    /// frame too.
     fn hits(&self, layer: &Layer, p: Pos2) -> bool {
         if layer.transform.bars && self.in_frame(p) {
             return true;
         }
         let uv = self.uv(layer, p);
-        (0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y)
+        let ([w, h], [x0, y0, x1, y1]) = (layer.size, layer.transform.kept(layer.size[0], layer.size[1]));
+        let (x, y) = (f64::from(uv.x) * w, f64::from(uv.y) * h);
+        (x0..=x1).contains(&x) && (y0..=y1).contains(&y)
     }
 
     /// Where `p` on the screen is in the layer's picture: from 0 to 1 across it and down.
@@ -431,13 +485,14 @@ impl Board {
     }
 }
 
-/// The corners of a layer's picture in the result's pixels from the frame's middle, going round it
-/// from the picture's top left.
+/// The corners of a layer's picture, what the crop leaves of it, in the result's pixels from the
+/// frame's middle, going round it from the picture's top left.
 fn corners_px(layer: &Layer, outline: Outline, pixels: [f64; 2]) -> [[f64; 2]; 4] {
     let [w, h] = layer.size;
     let t = &layer.transform;
     let scale = t.picture_scale(w, h, outline, pixels);
-    [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]].map(|p| {
+    let [x0, y0, x1, y1] = t.kept(w, h);
+    [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| {
         let [u, v] = t.source_to_output(w, h, p);
         [u * scale, v * scale]
     })
@@ -663,6 +718,8 @@ struct Sheets {
     pictures: Vec<Sheet>,
     outline: Outline,
     pixels: [f64; 2],
+    /// Its own size, in pixels.
+    size: [usize; 2],
 }
 
 impl PartialEq for Sheets {
@@ -671,6 +728,7 @@ impl PartialEq for Sheets {
         let same = |a: &Sheet, b: &Sheet| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4;
         self.outline == other.outline
             && self.pixels == other.pixels
+            && self.size == other.size
             && self.pictures.len() == other.pictures.len()
             && self.pictures.iter().zip(&other.pictures).all(|(a, b)| same(a, b))
     }
@@ -684,9 +742,9 @@ struct Composite {
 }
 
 /// How many pixels across and down a frame put together on the processor has, for a result of
-/// `pixels`.
-fn composed_size(pixels: [f64; 2]) -> [usize; 2] {
-    let scale = (COMPOSED_SHORT_SIDE / pixels[0].min(pixels[1])).min(1.0);
+/// `pixels`, at most `short_side` on its shorter side.
+fn composed_size(pixels: [f64; 2], short_side: f64) -> [usize; 2] {
+    let scale = (short_side / pixels[0].min(pixels[1])).min(1.0);
     pixels.map(|side| (side * scale).round().max(1.0) as usize)
 }
 
@@ -710,22 +768,22 @@ pub struct Canvas {
 impl Canvas {
     /// `layers`, the lowest first, put together on the processor as the file has them: a texture of
     /// the whole frame. Made again only when they change.
-    fn composed(&mut self, ctx: &egui::Context, layers: &[&Layer], outline: Outline, pixels: [f64; 2]) -> &TextureHandle {
+    fn composed(&mut self, ctx: &egui::Context, layers: &[&Layer], outline: Outline, pixels: [f64; 2], short_side: f64) -> &TextureHandle {
         let pictures = layers.iter().filter_map(|layer| Some((Arc::clone(layer.image.as_ref()?), layer.size, layer.transform, layer.opacity, layer.blend))).collect();
-        let sheets = Sheets { pictures, outline, pixels };
+        let sheets = Sheets { pictures, outline, pixels, size: composed_size(pixels, short_side) };
         if self.composite.as_ref().is_none_or(|composite| composite.sheets != sheets) {
             let list: Vec<blend::Sheet> = sheets
                 .pictures
                 .iter()
                 .map(|(image, size, transform, opacity, blend)| blend::Sheet { image, source: *size, transform: *transform, opacity: f64::from(*opacity), blend: *blend })
                 .collect();
-            let image = blend::compose(&list, outline, pixels, composed_size(pixels));
+            let image = blend::compose(&list, outline, pixels, sheets.size);
             match &mut self.composite {
                 Some(composite) => {
-                    composite.texture.set(image, TextureOptions::LINEAR);
+                    composite.texture.set(image, FRAME_TEXTURE);
                     composite.sheets = sheets;
                 }
-                None => self.composite = Some(Composite { sheets, texture: ctx.load_texture("composed frame", image, TextureOptions::LINEAR) }),
+                None => self.composite = Some(Composite { sheets, texture: ctx.load_texture("composed frame", image, FRAME_TEXTURE) }),
             }
         }
         &self.composite.as_ref().expect("made above").texture
@@ -989,16 +1047,21 @@ impl Canvas {
         let circle = (outline.mask == Mask::Circle).then(|| circle_points(frame.center(), frame.width() / 2.0));
         let cut = circle.as_deref();
         paint_area(&inside, frame, cut, Color32::BLACK);
-        // Up to the topmost picture that blends, they are put together on the processor; egui lays
-        // the rest over that.
-        let seen: Vec<&Layer> = layers.iter().filter(|layer| layer.apart.is_none()).collect();
-        let composed = seen.iter().rposition(|layer| !layer.blend.is_normal()).map_or(0, |top| top + 1);
-        if composed > 0 {
-            let texture = self.composed(ui.ctx(), &seen[..composed], outline, pixels);
+        if let Some(texture) = scene.output.frame {
+            // Output: the result's own frame, as the export makes it.
             inside.add(frame_picture(texture, frame, cut));
-        }
-        for layer in &seen[composed..] {
-            paint_layer(&inside, &board, layer, cut);
+        } else {
+            // Up to the topmost picture that blends, they are put together on the processor; egui
+            // lays the rest over that.
+            let seen: Vec<&Layer> = layers.iter().filter(|layer| layer.apart.is_none()).collect();
+            let composed = seen.iter().rposition(|layer| !layer.blend.is_normal()).map_or(0, |top| top + 1);
+            if composed > 0 {
+                let texture = self.composed(ui.ctx(), &seen[..composed], outline, pixels, scene.quality.composed_short_side());
+                inside.add(frame_picture(texture, frame, cut));
+            }
+            for layer in &seen[composed..] {
+                paint_layer(&inside, &board, layer, cut);
+            }
         }
         let apart = selected.filter(|&i| editing && layers[i].apart.is_some());
         if let Some(layer) = apart.map(|i| &layers[i]) {
@@ -1062,8 +1125,17 @@ impl Canvas {
         }
         if let Some(text) = scene.empty {
             painter.text(frame.center(), Align2::CENTER_CENTER, text, words, Color32::GRAY);
-        } else if selected.is_some_and(|i| editing && layers[i].texture.is_none()) {
+        } else if selected.is_some_and(|i| editing && layers[i].texture.is_none()) && scene.output.frame.is_none() {
             painter.text(frame.center(), Align2::CENTER_CENTER, "Preparing frames…", words, Color32::GRAY);
+        }
+        if scene.output.rendering && scene.empty.is_none() {
+            let text = "Rendering…";
+            let size = tag_size(&painter, text);
+            let at = pos2(frame.right().min(area.right()) - size.x - 6.0, frame.top().max(area.top()) + 6.0);
+            paint_tag(&painter, Rect::from_min_size(at, size), text, Color32::WHITE, TAG_BACKGROUND);
+        }
+        if let Some(notice) = scene.output.notice {
+            paint_notice(&painter, area, notice);
         }
 
         let painter = ui.painter_at(strip);
@@ -1091,7 +1163,24 @@ impl Canvas {
             }
             right = rect.left() - 2.0;
         }
-        painter.text(pos2(right - 4.0, strip.center().y), Align2::RIGHT_CENTER, "Wheel", FontId::proportional(12.0), ui.visuals().weak_text_color());
+        let wheel_words = painter.text(pos2(right - 4.0, strip.center().y), Align2::RIGHT_CENTER, "Wheel", FontId::proportional(12.0), ui.visuals().weak_text_color());
+        // How sharp the preview is, a switch of three in front of that.
+        let mut right = wheel_words.left() - 16.0;
+        for quality in PreviewQuality::ALL.into_iter().rev() {
+            let rect = Align2::RIGHT_CENTER.anchor_size(pos2(right, strip.center().y), tag_size(&painter, quality.name()));
+            let response = ui.interact(rect, ui.id().with(("preview quality", quality.name())), Sense::click());
+            let fill = match (scene.quality == quality, response.hovered()) {
+                (true, _) => ui.visuals().selection.bg_fill,
+                (false, true) => Color32::from_gray(70),
+                (false, false) => TAG_BACKGROUND,
+            };
+            paint_tag(&painter, rect, quality.name(), Color32::WHITE, fill);
+            if response.on_hover_text(quality.hint()).clicked() && scene.quality != quality {
+                change.quality = Some(quality);
+            }
+            right = rect.left() - 2.0;
+        }
+        painter.text(pos2(right - 4.0, strip.center().y), Align2::RIGHT_CENTER, "Preview Quality", FontId::proportional(12.0), ui.visuals().weak_text_color());
         let hint = if zoomed {
             "Click: back to Fit, the frame in the middle with all of the selected picture around it"
         } else {
@@ -1249,12 +1338,14 @@ fn frame_picture(texture: &TextureHandle, frame: Rect, cut: Option<&[Pos2]>) -> 
     Shape::mesh(mesh)
 }
 
-/// The whole picture of a source, placed where its frame sees it in `rect`, tinted with `color`.
+/// The picture of a source, what the crop leaves of it, placed where its frame sees it in `rect`,
+/// tinted with `color`.
 fn placed_picture(texture: &TextureHandle, rect: Rect, size: [f64; 2], t: &Transform, outline: Outline, color: Color32) -> Shape {
     let [w, h] = size;
     let pixels_per_source = f64::from(rect.width()) / t.size(w, h, outline)[0];
     let mut mesh = Mesh::with_texture(texture.id());
-    for [x, y] in [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]] {
+    let [x0, y0, x1, y1] = t.kept(w, h);
+    for [x, y] in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
         let [u, v] = t.source_to_output(w, h, [x, y]);
         let pos = rect.center() + vec2((u * pixels_per_source) as f32, (v * pixels_per_source) as f32);
         let uv = pos2((x / w) as f32, (y / h) as f32);
@@ -1462,6 +1553,15 @@ fn paint_label(painter: &Painter, at: Pos2, text: String, color: Color32, lock: 
     painter.galley(at + vec2(4.0 + room, 1.0), galley, color);
 }
 
+/// What is said over the preview, at its top in the middle: on a dark band, as wide as it needs
+/// and no wider than the preview.
+fn paint_notice(painter: &Painter, area: Rect, text: &str) {
+    let galley = painter.layout(text.to_owned(), FontId::proportional(14.0), NOTICE_COLOR, (area.width() - 40.0).max(100.0));
+    let rect = Rect::from_center_size(pos2(area.center().x, area.top() + 10.0 + galley.size().y / 2.0 + 4.0), galley.size() + vec2(16.0, 8.0));
+    painter.rect_filled(rect, 4.0, Color32::from_black_alpha(210));
+    painter.galley(rect.min + vec2(8.0, 4.0), galley, NOTICE_COLOR);
+}
+
 /// How large a tag with `text` is.
 fn tag_size(painter: &Painter, text: &str) -> Vec2 {
     painter.layout_no_wrap(text.to_owned(), FontId::proportional(12.0), Color32::WHITE).size() + vec2(8.0, 4.0)
@@ -1540,6 +1640,37 @@ mod tests {
         let barred = layer(Transform { bars: true, ..corner_picture(Anchor::TopRight) });
         assert!(board.hits(&barred, pos2(500.0, 300.0)));
         assert!(!board.hits(&barred, pos2(10.0, 300.0)), "past the frame only its picture");
+    }
+
+    #[test]
+    fn a_cropped_picture_is_what_the_crop_leaves() {
+        use crate::media::geometry::Crop;
+        let board = board();
+        // The corner picture, from 680, 82.5 to 920, 217.5 on the screen, a quarter cut off its left
+        // and a third off its bottom: the rest stays where it was.
+        let whole = corner_picture(Anchor::TopRight);
+        let cut = layer(Transform { crop: Crop { left: 0.25, bottom: 1.0 / 3.0, ..Crop::NONE }, ..whole });
+        let corners = board.corners(&cut);
+        assert!(corners[0].distance(pos2(740.0, 82.5)) < 1e-3 && corners[2].distance(pos2(920.0, 172.5)) < 1e-3, "{corners:?}");
+        assert!(board.hits(&cut, pos2(800.0, 150.0)));
+        assert!(!board.hits(&cut, pos2(700.0, 150.0)), "cut off its left");
+        assert!(!board.hits(&cut, pos2(800.0, 200.0)), "cut off its bottom");
+        // Mirrored in its place, the same part of the picture is cut: what was the left edge of what
+        // is left is now on its right, where it was.
+        let mirrored = layer(cut.transform.flipped(W, H));
+        let flipped = board.corners(&mirrored);
+        assert!(flipped[0].distance(pos2(920.0, 82.5)) < 1e-3 && flipped[1].distance(pos2(740.0, 82.5)) < 1e-3, "{flipped:?}");
+        assert!(board.hits(&mirrored, pos2(800.0, 150.0)) && !board.hits(&mirrored, pos2(700.0, 150.0)));
+        // Its handles are at the corners of what is left, and a corner resizes it from the opposite one.
+        let handles = Handles::of(corners);
+        assert_eq!(handles.at(pos2(741.0, 83.0)), Some(Handle::Corner(0)));
+        let fixed = corners_px(&cut, WIDE, PIXELS)[2];
+        let press = corners_px(&cut, WIDE, PIXELS)[0];
+        let grown = resized(&board, &cut, cut.transform, fixed, press, [press[0] - 120.0, press[1] - 90.0]);
+        let after = corners_px(&layer(grown), WIDE, PIXELS);
+        assert_near(after[2], fixed);
+        assert!(after[0][0] < press[0] - 100.0, "{after:?}");
+        assert_eq!(grown.crop, cut.transform.crop);
     }
 
     /// Twice the area of a polygon, by the shoelace.
@@ -1738,7 +1869,7 @@ mod tests {
         let mut canvas = Canvas::default();
         let layers = [layer(Transform::default())];
         let frames = [overlay()];
-        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None };
+        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None, quality: PreviewQuality::Low, output: OutputView::default() };
         let at = pos2(500.0, 350.0);
         let none = Modifiers::NONE;
         let mut changes = vec![run(&ctx, &mut canvas, &scene, 0.0, vec![], none), run(&ctx, &mut canvas, &scene, 0.1, vec![Event::PointerMoved(at)], none)];
@@ -1775,8 +1906,8 @@ mod tests {
         let covering = [top(Transform::default())];
         let smaller = Transform { zoom: 0.8, ..Transform::default() };
         let both = [Layer { key: Some(3), ..layer(Transform::default()) }, top(smaller)];
-        let before = Scene { layers: &covering, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None };
-        let after = Scene { layers: &both, selected: Some(1), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None };
+        let before = Scene { layers: &covering, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None, quality: PreviewQuality::Low, output: OutputView::default() };
+        let after = Scene { layers: &both, selected: Some(1), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None, quality: PreviewQuality::Low, output: OutputView::default() };
         // Its bottom right corner, as the view fits the frame in 1000×676 with room for the arrows.
         let scale = (1000.0 - 2.0 * MARGIN) / W as f32;
         let corner = pos2(500.0 + 960.0 * scale, 338.0 + 540.0 * scale);
@@ -1923,7 +2054,7 @@ mod tests {
         let mut canvas = Canvas::default();
         let layers = [Layer { key: Some(1), ..layer(corner_picture(Anchor::TopRight).turned(W, H, 30.0)) }];
         let frames = [overlay()];
-        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None };
+        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None, quality: PreviewQuality::Low, output: OutputView::default() };
         run(&ctx, &mut canvas, &scene, 0.0, vec![], Modifiers::NONE);
         let dot = Handles::of(fitted_board(&layers).corners(&layers[0])).top;
         run(&ctx, &mut canvas, &scene, 0.5, vec![Event::PointerMoved(dot), button(dot, true)], Modifiers::NONE);
@@ -1940,7 +2071,7 @@ mod tests {
         let start = corner_picture(Anchor::TopRight);
         let layers = [Layer { key: Some(1), ..layer(start) }];
         let frames = [overlay()];
-        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None };
+        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None, quality: PreviewQuality::Low, output: OutputView::default() };
         let at = pos2(300.0, 400.0);
         run(&ctx, &mut canvas, &scene, 0.0, vec![Event::PointerMoved(at)], Modifiers::NONE);
         canvas.toggle_menu();
@@ -1969,7 +2100,7 @@ mod tests {
         let mut canvas = Canvas::default();
         let layers = [Layer { key: Some(1), ..layer(corner_picture(Anchor::TopRight)) }];
         let frames = [overlay()];
-        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None };
+        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None, quality: PreviewQuality::Low, output: OutputView::default() };
         let at = pos2(300.0, 400.0);
         run(&ctx, &mut canvas, &scene, 0.0, vec![Event::PointerMoved(at)], Modifiers::NONE);
         canvas.toggle_wheel();
@@ -1989,7 +2120,7 @@ mod tests {
         let mut canvas = Canvas::default();
         let layers = [layer(Transform::default()), layer(corner_picture(Anchor::TopRight))];
         let frames = [overlay()];
-        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None };
+        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None, quality: PreviewQuality::Low, output: OutputView::default() };
         run(&ctx, &mut canvas, &scene, 0.0, vec![], Modifiers::NONE);
         let scale = (1000.0 - 2.0 * f64::from(MARGIN)) / W;
         let click = |at: Pos2, time: f64, canvas: &mut Canvas| {
@@ -2008,7 +2139,7 @@ mod tests {
         let start = corner_picture(Anchor::TopRight);
         let layers = [layer(start)];
         let frames = [overlay()];
-        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None };
+        let scene = Scene { layers: &layers, selected: Some(0), frames: &frames, pixels: PIXELS, playing: false, caption: "", empty: None, quality: PreviewQuality::Low, output: OutputView::default() };
         let at = pos2(300.0, 400.0);
         run(&ctx, &mut canvas, &scene, 0.0, vec![Event::PointerMoved(at)], Modifiers::NONE);
         let wheel = |modifiers| Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, 5.0), modifiers };

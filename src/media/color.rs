@@ -66,20 +66,36 @@ impl Grade {
         Self { curves, mix }
     }
 
-    /// Changes opaque pixels in place.
+    /// Changes pixels in place: their colours, and not how much of them shows.
     pub fn apply(&self, pixels: &mut [Color32]) {
         for pixel in pixels {
             let [r, g, b, a] = pixel.to_array();
-            let rgb = [self.curves[0][r as usize], self.curves[1][g as usize], self.curves[2][b as usize]].map(usize::from);
-            let out = |c: usize| (self.mix[c][0][rgb[0]] + self.mix[c][1][rgb[1]] + self.mix[c][2][rgb[2]]).clamp(0, 255) as u8;
-            *pixel = Color32::from_rgba_premultiplied(out(0), out(1), out(2), a);
+            *pixel = match a {
+                0 => continue,
+                255 => {
+                    let [r, g, b] = self.graded([r, g, b]);
+                    Color32::from_rgb(r, g, b)
+                }
+                // Kept as much as it shows: the colour itself first, and as much of the new one after.
+                _ => {
+                    let a = u32::from(a);
+                    let own = [r, g, b].map(|v| ((u32::from(v) * 255 + a / 2) / a).min(255) as u8);
+                    let [r, g, b] = self.graded(own).map(|v| ((u32::from(v) * a + 127) / 255) as u8);
+                    Color32::from_rgba_premultiplied(r, g, b, a as u8)
+                }
+            };
         }
+    }
+
+    fn graded(&self, [r, g, b]: [u8; 3]) -> [u8; 3] {
+        let rgb = [self.curves[0][r as usize], self.curves[1][g as usize], self.curves[2][b as usize]].map(usize::from);
+        [0, 1, 2].map(|c: usize| (self.mix[c][0][rgb[0]] + self.mix[c][1][rgb[1]] + self.mix[c][2][rgb[2]]).clamp(0, 255) as u8)
     }
 }
 
 /// The ffmpeg filters for the colour, to follow others in a chain: they start with a comma, take
-/// any picture and give back `yuv420p`. Empty if it changes nothing.
-pub fn filters(color: &Color) -> String {
+/// any picture and give back `yuv420p`, or one with its `alpha`. Empty if it changes nothing.
+pub fn filters(color: &Color, alpha: bool) -> String {
     if color.is_neutral() {
         return String::new();
     }
@@ -94,8 +110,9 @@ pub fn filters(color: &Color) -> String {
             mixer.push(format!("{}{}={cell:.6}", names[out], names[from]));
         }
     }
+    let (format, back) = if alpha { ("gbrap", "gbrap") } else { ("gbrp", "yuv420p") };
     format!(
-        ",format=gbrp,lutrgb=r='{}':g='{}':b='{}',colorchannelmixer={},format=yuv420p",
+        ",format={format},lutrgb=r='{}':g='{}':b='{}',colorchannelmixer={},format={back}",
         curve(gains[0]),
         curve(gains[1]),
         curve(gains[2]),
@@ -121,7 +138,13 @@ mod tests {
         for rgb in [[0, 0, 0], [12, 130, 250], [255, 255, 255]] {
             assert_eq!(graded(&neutral, rgb), rgb, "a neutral colour changes nothing");
         }
-        assert_eq!(filters(&neutral), "");
+        assert_eq!((filters(&neutral, false), filters(&neutral, true)), (String::new(), String::new()));
+        // Half of it showing: the colour as it would be, and half of that showing.
+        let mut pixels = [Color32::from_rgba_premultiplied(30, 50, 100, 128), Color32::TRANSPARENT];
+        Grade::new(&Color { exposure: 1.0, ..neutral }).apply(&mut pixels);
+        let [r, g, b, a] = pixels[0].to_array();
+        assert!(r.abs_diff(60) <= 1 && g.abs_diff(100) <= 1 && b == 128 && a == 128, "{r} {g} {b} {a}");
+        assert_eq!(pixels[1], Color32::TRANSPARENT, "nothing stays nothing");
         assert_eq!(graded(&Color { exposure: 1.0, ..neutral }, [60, 100, 200]), [120, 200, 255], "twice as bright, kept within");
         assert_eq!(graded(&Color { exposure: -1.0, ..neutral }, [60, 100, 200]), [30, 50, 100]);
         assert_eq!(graded(&Color { contrast: -100.0, ..neutral }, [0, 128, 255]), [128, 128, 128], "flat gray");
@@ -155,8 +178,8 @@ mod tests {
             Color { exposure: -0.4, contrast: -30.0, saturation: 30.0, temperature: -80.0 },
             Color { exposure: 0.0, contrast: 0.0, saturation: 0.0, temperature: 0.0 },
         ];
-        for color in colors {
-            let chain = format!("format=rgb24{},format=rgb24", filters(&color).replace(",format=yuv420p", ""));
+        for (color, alpha) in colors.into_iter().flat_map(|color| [(color, false), (color, true)]) {
+            let chain = format!("format=rgb24{},format=rgb24", filters(&color, alpha).replace(",format=yuv420p", ""));
             let mut child = tools::command(tools::FFMPEG)
                 .args(["-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "256x4", "-i", "pipe:0", "-vf", &chain, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
                 .stdin(std::process::Stdio::piped())
@@ -177,7 +200,7 @@ mod tests {
                 for c in 0..3 {
                     let off = (got[c] as i32 - want[c] as i32).abs();
                     worst = worst.max(off);
-                    assert!(off <= 1, "{color:?} pixel {n} {rgb:?}: ffmpeg {got:?}, preview {want:?}");
+                    assert!(off <= 1, "{color:?}, alpha {alpha}, pixel {n} {rgb:?}: ffmpeg {got:?}, preview {want:?}");
                 }
             }
             eprintln!("{color:?}: at most {worst} apart");

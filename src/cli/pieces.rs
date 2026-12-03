@@ -247,7 +247,7 @@ pub mod tests {
     use crate::media::probe::Rational;
 
     pub fn video(duration: f64) -> MediaInfo {
-        MediaInfo { duration, width: 1920, height: 1080, fps: Rational { num: 30, den: 1 }, has_audio: true, image: false }
+        MediaInfo { duration, width: 1920, height: 1080, fps: Rational { num: 30, den: 1 }, has_audio: true, image: false, alpha: Default::default(), from_start: false }
     }
 
     pub fn piece(file: &str, from: Option<f64>, to: Option<f64>, name: Option<&str>) -> Piece {

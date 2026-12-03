@@ -482,9 +482,30 @@ pub type ClipKey = u64;
 /// A clip as it is copied: with the track it is on and that track's kind.
 pub type Copied = (Clip, TrackId, TrackKind);
 
-/// The size of a source's picture, once its file has been read: what decides whether a clip's
-/// picture covers the frame.
-pub type Sizes<'a> = &'a dyn Fn(SourceId) -> Option<[f64; 2]>;
+/// What decides whether a clip's picture hides what is under it, once its source's file has been
+/// read: how large it is, and whether parts of it are transparent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub size: [f64; 2],
+    pub transparent: bool,
+}
+
+impl Shape {
+    /// None for a source of sound only, which has no picture.
+    pub fn of(info: &MediaInfo) -> Option<Self> {
+        info.has_video().then(|| Self { size: [info.width as f64, info.height as f64], transparent: info.transparent() })
+    }
+
+    /// Whether it hides all that is under it in the frame, where `transform` puts it: its picture
+    /// covers the frame, all of it opaque, or black bars are around it and behind it.
+    pub fn hides(&self, transform: &Transform, outline: Outline) -> bool {
+        let [w, h] = self.size;
+        transform.bars || (!self.transparent && transform.covers(w, h, outline))
+    }
+}
+
+/// The shapes of the sources' pictures.
+pub type Shapes<'a> = &'a dyn Fn(SourceId) -> Option<Shape>;
 
 /// A clip's key as a part of it: a new one for every clip made, a copy or a part of a cut too. Not
 /// saved, and no part of what the clip is: clips compare equal whatever their keys, so that an undo
@@ -1068,6 +1089,10 @@ impl Clip {
             set(&mut own.mirror, was.mirror, now.mirror);
             set(&mut own.bars, was.bars, now.bars);
             set(&mut own.anchor, was.anchor, now.anchor);
+            set(&mut own.crop.left, was.crop.left, now.crop.left);
+            set(&mut own.crop.top, was.crop.top, now.crop.top);
+            set(&mut own.crop.right, was.crop.right, now.crop.right);
+            set(&mut own.crop.bottom, was.crop.bottom, now.crop.bottom);
             set(&mut self.opacity, before.opacity, after.opacity);
             set(&mut self.blend, before.blend, after.blend);
             match (before.color().copied(), after.color().copied()) {
@@ -1408,25 +1433,23 @@ impl Sequence {
 
     /// Whether clip `id` hides everything under it at `t`: all of it shows there, not fading, it lies
     /// over what is under it without blending, and its picture, or its black bars, cover all of the
-    /// frame. A clip whose picture's size is not known yet covers the frame.
-    pub fn hides_below(&self, id: ClipId, t: f64, sizes: Sizes) -> bool {
+    /// frame: a picture with transparent parts does not. A clip whose picture is not known yet does.
+    pub fn hides_below(&self, id: ClipId, t: f64, shapes: Shapes) -> bool {
         let clip = self.clip(id);
         let outline = self.output.outline();
-        clip.opacity_at(t) >= 1.0
-            && clip.blend.is_normal()
-            && (clip.transform.bars || sizes(clip.source).is_none_or(|[w, h]| clip.transform.covers(w, h, outline)))
+        clip.opacity_at(t) >= 1.0 && clip.blend.is_normal() && shapes(clip.source).is_none_or(|shape| shape.hides(&clip.transform, outline))
     }
 
     /// The clips seen at `t`, the lowest first: from the topmost one down to the first that hides
     /// everything under it.
-    pub fn stack_at(&self, t: f64, sizes: Sizes) -> Vec<ClipId> {
+    pub fn stack_at(&self, t: f64, shapes: Shapes) -> Vec<ClipId> {
         let mut stack = Vec::new();
         let visible = self.tracks.iter().enumerate().rev().filter(|(_, track)| track.kind == TrackKind::Video && !track.hidden);
         for (track, clips) in visible {
             let Some(index) = clips.clip_at(t) else { continue };
             let id = ClipId { track, index };
             stack.push(id);
-            if self.hides_below(id, t, sizes) {
+            if self.hides_below(id, t, shapes) {
                 break;
             }
         }
@@ -1436,13 +1459,13 @@ impl Sequence {
 
     /// The output's proportions were `from`: the pictures that stay in place against a point of the
     /// frame move to the frame there is now. Those that follow the frame stay as they are.
-    pub fn keep_anchors(&mut self, from: Outline, sizes: Sizes) {
+    pub fn keep_anchors(&mut self, from: Outline, shapes: Shapes) {
         let to = self.output.outline();
         if from == to {
             return;
         }
         for clip in self.tracks.iter_mut().flat_map(|track| &mut track.clips) {
-            if let Some([w, h]) = sizes(clip.source).filter(|_| !clip.transform.anchor.is_frame()) {
+            if let Some([w, h]) = shapes(clip.source).map(|shape| shape.size).filter(|_| !clip.transform.anchor.is_frame()) {
                 clip.transform = clip.transform.moved_to(w, h, from, to).clamped(w, h, to);
             }
         }
@@ -1483,7 +1506,7 @@ impl Sequence {
 
     /// What the picture is made of in `range`: pieces of it, each with the clips seen there, the
     /// lowest first. Pieces that follow each other with the same clips are one.
-    pub fn layers(&self, range: Span, sizes: Sizes) -> Vec<(Span, Vec<ClipId>)> {
+    pub fn layers(&self, range: Span, shapes: Shapes) -> Vec<(Span, Vec<ClipId>)> {
         let mut cuts = vec![range.start, range.end];
         for (_, clip) in self.seen_clips() {
             let (fade_in, fade_out) = clip.fade_lengths();
@@ -1495,7 +1518,7 @@ impl Sequence {
         let mut pieces: Vec<(Span, Vec<ClipId>)> = Vec::new();
         for pair in cuts.windows(2) {
             let span = Span { start: pair[0], end: pair[1] };
-            let stack = self.stack_at((span.start + span.end) / 2.0, sizes);
+            let stack = self.stack_at((span.start + span.end) / 2.0, shapes);
             match pieces.last_mut() {
                 Some((last, clips)) if *clips == stack => last.end = span.end,
                 _ => pieces.push((span, stack)),
@@ -1506,9 +1529,9 @@ impl Sequence {
 
     /// The source seen longest in the export range at the bottom of what is seen: what the result is
     /// mostly made of, a picture laid over it or not.
-    pub fn main_source(&self, sizes: Sizes) -> Option<SourceId> {
+    pub fn main_source(&self, shapes: Shapes) -> Option<SourceId> {
         let mut seen: Vec<(SourceId, f64)> = Vec::new();
-        for (span, stack) in self.layers(self.export, sizes) {
+        for (span, stack) in self.layers(self.export, shapes) {
             let Some(&id) = stack.first() else { continue };
             let source = self.clip(id).source;
             match seen.iter_mut().find(|(known, _)| *known == source) {
@@ -3221,7 +3244,7 @@ mod tests {
         sequence.tracks.push(track_of(vec![Clip { start: 2.0, ..Clip::of(1, "b".into(), 4.0) }]));
         sequence.tracks.push(track_of(vec![Clip { start: 3.0, ..Clip::of(2, "c".into(), 1.0) }]));
         let (a, b, c) = (ClipId { track: 0, index: 0 }, ClipId { track: 1, index: 0 }, ClipId { track: 2, index: 0 });
-        let full_hd: Sizes = &|_| Some([1920.0, 1080.0]);
+        let full_hd: Shapes = &|_| Some(FULL_HD);
         assert_eq!(sequence.stack_at(3.5, full_hd), [c]);
         assert_eq!(sequence.stack_at(1.0, full_hd), [a]);
         // Smaller than the frame, or turned, a picture leaves the rest to what is under it.
@@ -3245,6 +3268,27 @@ mod tests {
         assert_eq!(sequence.layers(span(0.0, 10.0), full_hd), [(span(0.0, 3.0), vec![a]), (span(3.0, 4.0), vec![a, c]), (span(4.0, 10.0), vec![a])]);
     }
 
+    /// An opaque picture of a recording.
+    const FULL_HD: Shape = Shape { size: [1920.0, 1080.0], transparent: false };
+
+    #[test]
+    fn a_picture_with_transparent_parts_hides_nothing_without_bars() {
+        use crate::core::preset::PresetId;
+        let mut sequence = Sequence::new(Clip::new("a".into(), 10.0));
+        sequence.output = Output { preset: PresetId::Landscape, ..Output::default() };
+        sequence.tracks.push(track_of(vec![Clip::of(1, "smoke".into(), 10.0)]));
+        let (a, smoke) = (ClipId { track: 0, index: 0 }, ClipId { track: 1, index: 0 });
+        let shapes: Shapes = &|source| Some(Shape { transparent: source == 1, ..FULL_HD });
+        // Over all of the frame, and what is under it shows all the same.
+        assert_eq!(sequence.stack_at(5.0, shapes), [a, smoke]);
+        assert_eq!(sequence.stack_at(5.0, &|_| Some(FULL_HD)), [smoke]);
+        // What the result is made of is the recording under it.
+        assert_eq!(sequence.main_source(shapes), Some(0));
+        // With bars it has black behind it.
+        sequence.clip_mut(smoke).transform.bars = true;
+        assert_eq!(sequence.stack_at(5.0, shapes), [smoke]);
+    }
+
     #[test]
     fn a_clip_not_all_there_or_blending_shows_what_is_under_it() {
         use crate::core::preset::PresetId;
@@ -3252,7 +3296,7 @@ mod tests {
         sequence.output = Output { preset: PresetId::Landscape, ..Output::default() };
         sequence.tracks.push(track_of(vec![Clip::of(1, "b".into(), 10.0)]));
         let (a, b) = (ClipId { track: 0, index: 0 }, ClipId { track: 1, index: 0 });
-        let full_hd: Sizes = &|_| Some([1920.0, 1080.0]);
+        let full_hd: Shapes = &|_| Some(FULL_HD);
         assert_eq!(sequence.stack_at(5.0, full_hd), [b]);
         assert!(!sequence.clip(b).mixes());
         // Less than all of it.
@@ -3312,14 +3356,14 @@ mod tests {
         let before = sequence.clone();
         let from = sequence.output.outline();
         sequence.output.preset = PresetId::Vertical;
-        let sizes: Sizes = &|_| Some([1920.0, 1080.0]);
-        sequence.keep_anchors(from, sizes);
+        let full_hd: Shapes = &|_| Some(FULL_HD);
+        sequence.keep_anchors(from, full_hd);
         assert_eq!(sequence.clip(a).transform, before.clip(a).transform);
         let moved = before.clip(b).transform.moved_to(1920.0, 1080.0, from, sequence.output.outline());
         assert_eq!(sequence.clip(b).transform, moved);
         // The same proportions change nothing.
         let again = sequence.clone();
-        sequence.keep_anchors(sequence.output.outline(), sizes);
+        sequence.keep_anchors(sequence.output.outline(), full_hd);
         assert_eq!(sequence, again);
     }
 
@@ -3406,13 +3450,13 @@ mod tests {
     #[test]
     fn the_main_source_is_the_one_seen_longest() {
         let mut sequence = Sequence::new(Clip::new("a".into(), 10.0));
-        let unknown: Sizes = &|_| None;
+        let unknown: Shapes = &|_| None;
         assert_eq!(sequence.main_source(unknown), Some(0));
         // Two clips of source 1 cover 7 s of the 10 s of source 0.
         sequence.tracks.push(track_of(vec![Clip { start: 1.0, ..Clip::of(1, "b".into(), 4.0) }, Clip { start: 6.0, ..Clip::of(1, "c".into(), 3.0) }]));
         assert_eq!(sequence.main_source(unknown), Some(1));
         // Pictures smaller than the frame lie over source 0: that is what the result is made of.
-        let full_hd: Sizes = &|_| Some([1920.0, 1080.0]);
+        let full_hd: Shapes = &|_| Some(FULL_HD);
         for clip in &mut sequence.tracks[1].clips {
             clip.transform.zoom = 0.5;
         }
@@ -3868,7 +3912,7 @@ mod tests {
     }
 
     fn image_info() -> MediaInfo {
-        MediaInfo { duration: 0.0, width: 1920, height: 1080, fps: crate::media::probe::Rational { num: 25, den: 1 }, has_audio: false, image: true }
+        MediaInfo { duration: 0.0, width: 1920, height: 1080, fps: crate::media::probe::Rational { num: 25, den: 1 }, has_audio: false, image: true, alpha: Default::default(), from_start: false }
     }
 
     #[test]

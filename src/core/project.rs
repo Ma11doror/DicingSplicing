@@ -21,9 +21,10 @@ pub const RENDERS_FOLDER: &str = "renders";
 /// hold one picture. 9: frames held inside a clip, the Freeze effect. 10: parts of a clip in slow
 /// motion, the SlowMotion effect. 11: pictures anywhere on the frame, their anchor. 12: a clip's
 /// opacity and blend mode. 13: a project is a file of its own and is called what the file is, so
-/// only the `project.json` of an older project has its name inside. An editor that knows less can't
-/// open such a file, and so can't lose what it does not know by saving it.
-pub const VERSION: u32 = 13;
+/// only the `project.json` of an older project has its name inside. 14: a crop of a clip's picture.
+/// An editor that knows less can't open such a file, and so can't lose what it does not know by
+/// saving it, or show the picture whole where it is cut.
+pub const VERSION: u32 = 14;
 
 /// Whether `path` is the `project.json` of a project made before projects were files of their own.
 pub fn is_old_file(path: &Path) -> bool {
@@ -137,6 +138,20 @@ pub struct ViewState {
     pub sources_sort: SourcesSort,
     /// How much room the Sources list gives the sources, once its corner has been dragged.
     pub sources_size: Option<[f32; 2]>,
+    /// How sharp the preview is.
+    pub preview_quality: PreviewQuality,
+}
+
+/// How sharp the preview is: the project's own choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreviewQuality {
+    /// The frames prepared for the editor: the smoothest, and the least room on the disk.
+    #[default]
+    Low,
+    /// Larger frames, prepared when asked for: sharper, at the same size on the screen.
+    High,
+    /// The frames as the export makes them: from the sources, at the output's size.
+    Output,
 }
 
 /// How the Sources list shows the sources.
@@ -283,7 +298,16 @@ mod tests {
         sequence.settings.rate = Rate::Bitrate(4000);
         sequence.settings.fades = (0.5, 2.0);
         let clip = sequence.clip_mut(id);
-        clip.transform = Transform { cx: 0.25, cy: 0.75, zoom: 1.5, angle_deg: -33.5, mirror: true, bars: true, anchor: crate::media::geometry::Anchor::TopRight };
+        clip.transform = Transform {
+            cx: 0.25,
+            cy: 0.75,
+            zoom: 1.5,
+            angle_deg: -33.5,
+            mirror: true,
+            bars: true,
+            anchor: crate::media::geometry::Anchor::TopRight,
+            crop: crate::media::geometry::Crop { left: 0.1, top: 0.05, right: 0.0, bottom: 0.2 },
+        };
         clip.volume = 0.5;
         clip.muted = true;
         clip.add_fade(crate::core::edit::Edge::Out);
@@ -300,6 +324,7 @@ mod tests {
             sources_view: SourcesView::Thumbnails,
             sources_sort: SourcesSort { by: SourcesOrder::Modified, descending: true },
             sources_size: Some([720.0, 450.0]),
+            preview_quality: PreviewQuality::High,
         };
         project
     }
@@ -319,6 +344,35 @@ mod tests {
         // Only the project file: the temporary one is gone.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_of_the_last_format_opens_and_is_saved_in_this_one() {
+        let dir = temp_dir("format13");
+        let file = dir.join("before crop.dspr");
+        let mut value = serde_json::to_value(edited()).unwrap();
+        value["version"] = 13.into();
+        // A transform of then: no crop in it.
+        let transform = &mut value["sequence"]["tracks"][0]["clips"][0]["transform"];
+        transform.as_object_mut().unwrap().remove("crop");
+        fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+        let project = Project::load(&file).unwrap();
+        assert!(project.sequence.tracks[0].clips[0].transform.crop.is_none());
+        project.save(&file).unwrap();
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(written["version"], 14);
+        // Nothing cut: nothing written about it.
+        assert_eq!(written["sequence"]["tracks"][0]["clips"][0]["transform"].get("crop"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_view_from_before_the_preview_quality_shows_low() {
+        let view: ViewState = serde_json::from_str(r#"{"playhead": 2.0, "loop_export": true}"#).unwrap();
+        assert_eq!(view.preview_quality, PreviewQuality::Low);
+        assert!(view.loop_export && view.playhead == 2.0);
+        let written = serde_json::to_value(ViewState { preview_quality: PreviewQuality::Output, ..ViewState::default() }).unwrap();
+        assert_eq!(written["preview_quality"], "Output");
     }
 
     #[test]

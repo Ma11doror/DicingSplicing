@@ -8,6 +8,9 @@
 //! The frame is the whole result, and the picture lies on it anywhere, as large as the zoom makes
 //! it: covering it, inside it, or partly past its edges. Where the picture leaves the frame empty,
 //! the clips under it show, or black; with bars that part is black and hides them.
+//!
+//! The picture is what the crop leaves of the source: its edges, its middle and its size are those
+//! of that part, wherever a picture's are counted. Cutting it does not move what is left.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +21,67 @@ pub const MIN_ZOOM: f64 = 0.1;
 /// How narrow or wide a frame can get.
 pub const MIN_ASPECT: f64 = 0.1;
 pub const MAX_ASPECT: f64 = 10.0;
+/// The least a crop leaves of the source's width and of its height.
+pub const MIN_KEPT: f64 = 0.02;
+
+/// How much is cut off each side of the source's picture, as fractions of its width and height:
+/// the sides of the source as it is recorded, before it is mirrored or turned, so that the same part
+/// of it stays cut whichever way it is shown. What is cut is not there: what is under the clip shows
+/// in its place, or black with bars.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Crop {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl Crop {
+    pub const NONE: Self = Self { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+
+    pub fn is_none(&self) -> bool {
+        *self == Self::NONE
+    }
+
+    /// Within reason: nothing below 0, and at least `MIN_KEPT` of the source left across and down,
+    /// the two sides giving way alike. What is not a number cuts nothing.
+    pub fn clamped(self) -> Self {
+        let usable = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let pair = |a: f64, b: f64| {
+            let (a, b) = (usable(a), usable(b));
+            let most = 1.0 - MIN_KEPT;
+            if a + b > most {
+                (a * most / (a + b), b * most / (a + b))
+            } else {
+                (a, b)
+            }
+        };
+        let (left, right) = pair(self.left, self.right);
+        let (top, bottom) = pair(self.top, self.bottom);
+        Self { left, top, right, bottom }
+    }
+
+    /// The sides as they are seen, before the picture is turned: left, top, right, bottom. Left and
+    /// right swap when it is mirrored.
+    pub fn seen(&self, mirror: bool) -> [f64; 4] {
+        if mirror {
+            [self.right, self.top, self.left, self.bottom]
+        } else {
+            [self.left, self.top, self.right, self.bottom]
+        }
+    }
+
+    /// The crop whose sides are seen as `sides`: see `seen`.
+    pub fn of_seen(sides: [f64; 4], mirror: bool) -> Self {
+        let [left, top, right, bottom] = sides;
+        if mirror {
+            Self { left: right, top, right: left, bottom }
+        } else {
+            Self { left, top, right, bottom }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mask {
@@ -199,15 +263,36 @@ pub struct Transform {
     /// Where the picture stays when the frame's proportions change.
     #[serde(default, skip_serializing_if = "Anchor::is_frame")]
     pub anchor: Anchor,
+    /// What is cut off the source's sides.
+    #[serde(default, skip_serializing_if = "Crop::is_none")]
+    pub crop: Crop,
 }
 
 impl Default for Transform {
     fn default() -> Self {
-        Self { cx: 0.5, cy: 0.5, zoom: 1.0, angle_deg: 0.0, mirror: false, bars: false, anchor: Anchor::Frame }
+        Self { cx: 0.5, cy: 0.5, zoom: 1.0, angle_deg: 0.0, mirror: false, bars: false, anchor: Anchor::Frame, crop: Crop::NONE }
     }
 }
 
 impl Transform {
+    /// What of the source the crop leaves, in its pixels: from `x0, y0` to `x1, y1`.
+    pub fn kept(&self, w: f64, h: f64) -> [f64; 4] {
+        let c = self.crop;
+        [c.left * w, c.top * h, (1.0 - c.right) * w, (1.0 - c.bottom) * h]
+    }
+
+    /// The middle of what the crop leaves, in source pixels.
+    fn kept_middle(&self, w: f64, h: f64) -> [f64; 2] {
+        let [x0, y0, x1, y1] = self.kept(w, h);
+        [(x0 + x1) / 2.0, (y0 + y1) / 2.0]
+    }
+
+    /// The size of what the crop leaves, in source pixels.
+    pub fn kept_size(&self, w: f64, h: f64) -> [f64; 2] {
+        let [x0, y0, x1, y1] = self.kept(w, h);
+        [x1 - x0, y1 - y0]
+    }
+
     /// Width and height of the frame in source pixels.
     pub fn size(&self, w: f64, h: f64, outline: Outline) -> [f64; 2] {
         let [fw, fh] = outline.fit(w, h);
@@ -246,20 +331,43 @@ impl Transform {
     /// The whole picture in the middle of the frame. Around it the frame is empty, or black with bars.
     pub fn showing_whole_picture(&self, w: f64, h: f64, outline: Outline) -> Self {
         let [fw, fh] = outline.fit(w, h);
+        let [kw, kh] = self.kept_size(w, h);
         let zoom = match outline.mask {
             // All the corners of the picture have to be inside the circle.
-            Mask::Circle => fw / w.hypot(h),
+            Mask::Circle => fw / kw.hypot(kh),
             Mask::Rect => {
                 let (sin, cos) = abs_sin_cos(self.angle_deg);
-                (fw / (w * cos + h * sin)).min(fh / (w * sin + h * cos))
+                (fw / (kw * cos + kh * sin)).min(fh / (kw * sin + kh * cos))
             }
         };
-        Self { cx: 0.5, cy: 0.5, zoom: zoom.max(MIN_ZOOM), anchor: Anchor::Frame, ..*self }
+        let [mx, my] = self.kept_middle(w, h);
+        Self { cx: mx / w, cy: my / h, zoom: zoom.max(MIN_ZOOM), anchor: Anchor::Frame, ..*self }
     }
 
     /// The largest centered frame inside the picture, turned as it is: the picture covers it all.
     pub fn filling_frame(&self, w: f64, h: f64, outline: Outline) -> Self {
-        Self { cx: 0.5, cy: 0.5, zoom: outline.min_zoom(w, h, self.angle_deg), bars: false, anchor: Anchor::Frame, ..*self }
+        let zoom = if self.crop.is_none() {
+            outline.min_zoom(w, h, self.angle_deg)
+        } else {
+            // The frame, a `zoom`-th of the largest one inside the source, turned, inside what is left.
+            let [kw, kh] = self.kept_size(w, h);
+            let [ex, ey] = outline.extents(outline.fit(w, h), self.angle_deg);
+            (2.0 * ex / kw).max(2.0 * ey / kh)
+        };
+        let [mx, my] = self.kept_middle(w, h);
+        Self { cx: mx / w, cy: my / h, zoom, bars: false, anchor: Anchor::Frame, ..*self }
+    }
+
+    /// The picture in the middle of the frame: what the crop leaves, its middle on the frame's.
+    pub fn centered(&self, w: f64, h: f64) -> Self {
+        let [mx, my] = self.kept_middle(w, h);
+        Self { cx: mx / w, cy: my / h, ..*self }
+    }
+
+    /// Back to the start: the picture covering the frame, in its middle, not turned, mirrored or
+    /// barred, following the frame. The crop stays: what it leaves is the picture.
+    pub fn reset(&self, w: f64, h: f64, outline: Outline) -> Self {
+        Self { crop: self.crop, ..Self::default() }.filling_frame(w, h, outline)
     }
 
     /// Keeps the numbers usable: the zoom in its range, and the frame within reach of the picture.
@@ -269,14 +377,15 @@ impl Transform {
         let usable = |v: f64, default: f64| if v.is_finite() { v } else { default };
         self.zoom = usable(self.zoom, 1.0).clamp(MIN_ZOOM, MAX_ZOOM);
         self.angle_deg = usable(self.angle_deg, 0.0);
+        self.crop = self.crop.clamped();
         // Up to one and a half frames past the picture's edges: far enough for it to leave the frame.
         let [fw, fh] = self.size(w, h, outline);
         let reach = fw.max(fh) * 1.5;
-        let (rx, ry) = ((reach + w / 2.0) / w, (reach + h / 2.0) / h);
+        let [x0, y0, x1, y1] = self.kept(w, h);
         // A picture of no size, as sound has, has no reach to keep to.
-        let reach = |v: f64, r: f64| if r.is_finite() { usable(v, 0.5).clamp(0.5 - r, 0.5 + r) } else { usable(v, 0.5) };
-        self.cx = reach(self.cx, rx);
-        self.cy = reach(self.cy, ry);
+        let within = |v: f64, low: f64, high: f64| if low.is_finite() && high.is_finite() { usable(v, 0.5).clamp(low, high) } else { usable(v, 0.5) };
+        self.cx = within(self.cx, (x0 - reach) / w, (x1 + reach) / w);
+        self.cy = within(self.cy, (y0 - reach) / h, (y1 + reach) / h);
         self
     }
 
@@ -284,7 +393,8 @@ impl Transform {
     pub fn covers(&self, w: f64, h: f64, outline: Outline) -> bool {
         // A thousandth of a pixel: what rounding leaves of a frame that fits exactly.
         const SLACK: f64 = 1e-3;
-        let inside = |[x, y]: [f64; 2]| (-SLACK..=w + SLACK).contains(&x) && (-SLACK..=h + SLACK).contains(&y);
+        let [x0, y0, x1, y1] = self.kept(w, h);
+        let inside = |[x, y]: [f64; 2]| (x0 - SLACK..=x1 + SLACK).contains(&x) && (y0 - SLACK..=y1 + SLACK).contains(&y);
         match outline.mask {
             Mask::Rect => self.corners(w, h, outline).into_iter().all(inside),
             Mask::Circle => {
@@ -304,8 +414,9 @@ impl Transform {
     /// Where the picture is on a frame of `pixels`, in those pixels.
     pub fn placement(&self, w: f64, h: f64, outline: Outline, pixels: [f64; 2]) -> Placement {
         let scale = self.picture_scale(w, h, outline, pixels);
-        let [u, v] = self.source_to_output(w, h, [w / 2.0, h / 2.0]);
-        Placement { center: [u * scale, v * scale], size: [w * scale, h * scale], angle_deg: self.angle_deg }
+        let [u, v] = self.picture_offset(w, h);
+        let [kw, kh] = self.kept_size(w, h);
+        Placement { center: [u * scale, v * scale], size: [kw * scale, kh * scale], angle_deg: self.angle_deg }
     }
 
     /// The picture `factor` times as large, from its anchor: its offsets from what the anchor names
@@ -330,7 +441,7 @@ impl Transform {
     /// pixels of a frame of `pixels`; turned and mirrored as it is.
     #[allow(clippy::too_many_arguments)]
     pub fn placed(&self, w: f64, h: f64, outline: Outline, pixels: [f64; 2], center: [f64; 2], width: f64) -> Self {
-        let scale = width / w;
+        let scale = width / self.kept_size(w, h)[0];
         let zoom = outline.fit(w, h)[0] * scale / pixels[0];
         Self { zoom, ..*self }.with_picture_at(w, h, [center[0] / scale, center[1] / scale])
     }
@@ -339,12 +450,13 @@ impl Transform {
     /// pixels, along the output's axes.
     fn with_picture_at(&self, w: f64, h: f64, offset: [f64; 2]) -> Self {
         let [x, y] = Self { cx: 0.0, cy: 0.0, ..*self }.output_to_source(w, h, offset);
-        Self { cx: (w / 2.0 - x) / w, cy: (h / 2.0 - y) / h, ..*self }
+        let [mx, my] = self.kept_middle(w, h);
+        Self { cx: (mx - x) / w, cy: (my - y) / h, ..*self }
     }
 
     /// The picture's middle from the frame's middle, in source pixels along the output's axes.
     fn picture_offset(&self, w: f64, h: f64) -> [f64; 2] {
-        self.source_to_output(w, h, [w / 2.0, h / 2.0])
+        self.source_to_output(w, h, self.kept_middle(w, h))
     }
 
     /// The same picture on a frame of other proportions, `to` instead of `from`: as far from the point
@@ -692,6 +804,94 @@ mod tests {
         // Turned, the frame still fits the picture, so it is smaller.
         let t = Transform { angle_deg: 30.0, ..Default::default() }.filling_frame(W, H, VERTICAL);
         assert!(t.zoom > 1.0 && t.covers(W, H, VERTICAL));
+    }
+
+    const CUT: Crop = Crop { left: 0.25, top: 0.1, right: 0.05, bottom: 0.3 };
+
+    #[test]
+    fn a_crop_leaves_the_rest_where_it_was() {
+        let pixels = [1920.0, 1080.0];
+        for (mirror, angle_deg) in [(false, 0.0), (true, 0.0), (false, 30.0), (true, -75.0)] {
+            let whole = Transform { cx: 0.4, cy: 0.6, zoom: 0.6, angle_deg, mirror, ..Default::default() };
+            let cut = Transform { crop: CUT, ..whole };
+            // The same point of the source is in the same place of the frame.
+            for point in [[700.0, 300.0], [1500.0, 700.0]] {
+                assert_close(cut.source_to_output(W, H, point), whole.source_to_output(W, H, point));
+            }
+            // What is left: 70 % across and 60 % down, its middle where that part of the whole was.
+            let (p, q) = (cut.placement(W, H, WIDE, pixels), whole.placement(W, H, WIDE, pixels));
+            assert_close(p.size, [q.size[0] * 0.7, q.size[1] * 0.6]);
+            let middle = whole.source_to_output(W, H, [W * (0.25 + 0.95) / 2.0, H * (0.1 + 0.7) / 2.0]);
+            let scale = whole.picture_scale(W, H, WIDE, pixels);
+            assert_close(p.center, middle.map(|v| v * scale));
+            // Placed back where it is, it stays.
+            let back = cut.placed(W, H, WIDE, pixels, p.center, p.size[0]);
+            assert_close([back.cx, back.cy], [cut.cx, cut.cy]);
+            assert!((back.zoom - cut.zoom).abs() < 1e-9 && back.crop == CUT);
+        }
+    }
+
+    #[test]
+    fn fit_and_fill_go_by_what_the_crop_leaves() {
+        for (outline, angle_deg) in [(WIDE, 0.0), (VERTICAL, 0.0), (CIRCLE, 0.0), (VERTICAL, 20.0), (WIDE, -45.0)] {
+            let t = Transform { cx: 0.1, cy: 0.9, zoom: 0.4, angle_deg, crop: CUT, ..Default::default() };
+            let fill = t.filling_frame(W, H, outline);
+            assert!(fill.covers(W, H, outline), "{outline:?} at {angle_deg}°");
+            // As large as it can be: a little more of the frame and it reaches past the cut.
+            assert!(!Transform { zoom: fill.zoom * 0.99, ..fill }.covers(W, H, outline), "{outline:?} at {angle_deg}°");
+            assert_close([fill.cx, fill.cy], [(0.25 + 0.95) / 2.0, (0.1 + 0.7) / 2.0]);
+            // Fit: every corner of what is left is inside the frame, and one of them on its edge.
+            let fit = t.showing_whole_picture(W, H, outline);
+            let [fw, fh] = fit.size(W, H, outline);
+            let [x0, y0, x1, y1] = fit.kept(W, H);
+            let mut touches = false;
+            for corner in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
+                let [u, v] = fit.source_to_output(W, H, corner);
+                let (inside, edge) = match outline.mask {
+                    Mask::Circle => (u.hypot(v) <= fw / 2.0 + 1e-6, (u.hypot(v) - fw / 2.0).abs() < 1e-6),
+                    Mask::Rect => (u.abs() <= fw / 2.0 + 1e-6 && v.abs() <= fh / 2.0 + 1e-6, (u.abs() - fw / 2.0).abs() < 1e-6 || (v.abs() - fh / 2.0).abs() < 1e-6),
+                };
+                assert!(inside, "{outline:?} at {angle_deg}°");
+                touches |= edge;
+            }
+            assert!(touches, "{outline:?} at {angle_deg}°");
+        }
+        // Without a crop, the same as before it was there.
+        assert_eq!(Transform { angle_deg: 30.0, ..Default::default() }.filling_frame(W, H, VERTICAL).zoom, VERTICAL.min_zoom(W, H, 30.0));
+    }
+
+    #[test]
+    fn a_cut_part_does_not_cover_the_frame() {
+        assert!(Transform::default().covers(W, H, WIDE));
+        assert!(!Transform { crop: Crop { left: 0.1, ..Crop::NONE }, ..Default::default() }.covers(W, H, WIDE));
+        // Cut where the frame does not reach, it still covers it.
+        let close = Transform { zoom: 2.0, crop: Crop { left: 0.2, right: 0.2, ..Crop::NONE }, ..Default::default() };
+        assert!(close.covers(W, H, WIDE));
+    }
+
+    #[test]
+    fn reset_keeps_the_crop_and_covers_the_frame_with_what_is_left() {
+        let t = Transform { cx: 0.1, cy: 0.5, zoom: 0.3, angle_deg: 40.0, mirror: true, bars: true, anchor: Anchor::Left, crop: CUT };
+        let reset = t.reset(W, H, VERTICAL);
+        assert_eq!((reset.crop, reset.angle_deg, reset.mirror, reset.bars, reset.anchor), (CUT, 0.0, false, false, Anchor::Frame));
+        assert!(reset.covers(W, H, VERTICAL));
+        assert_eq!(Transform { cx: 0.3, ..Default::default() }.reset(W, H, VERTICAL), Transform::default());
+    }
+
+    #[test]
+    fn the_crop_stays_in_reason_and_its_sides_swap_when_seen_mirrored() {
+        assert_eq!(Crop { left: -0.5, top: f64::NAN, right: 0.2, bottom: 2.0 }.clamped(), Crop { left: 0.0, top: 0.0, right: 0.2, bottom: 1.0 - MIN_KEPT });
+        let too_much = Crop { left: 0.6, right: 0.6, ..Crop::NONE }.clamped();
+        assert!((too_much.left - (1.0 - MIN_KEPT) / 2.0).abs() < 1e-12 && too_much.left == too_much.right);
+        assert_eq!(CUT.seen(false), [0.25, 0.1, 0.05, 0.3]);
+        assert_eq!(CUT.seen(true), [0.05, 0.1, 0.25, 0.3]);
+        for mirror in [false, true] {
+            assert_eq!(Crop::of_seen(CUT.seen(mirror), mirror), CUT);
+        }
+        // Clamped, a transform keeps its frame within reach of what is left.
+        let far = Transform { cx: -5.0, crop: CUT, ..Default::default() }.clamped(W, H, WIDE);
+        let [fw, _] = far.size(W, H, WIDE);
+        assert!((far.cx * W - (0.25 * W - fw * 1.5)).abs() < 1e-6, "{}", far.cx);
     }
 
     #[test]
